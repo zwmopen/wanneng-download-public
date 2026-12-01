@@ -12,8 +12,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-SHARED_NOTIFY_PY = Path(r"D:\AICode\AI\skills\技能包\技能\shared-notification\scripts\notify.py")
-SHARED_FEISHU_PY = Path(r"D:\AICode\AI\skills\技能包\技能\shared-notification\scripts\feishu_notify.py")
+SHARED_NOTIFY_PY = Path(os.environ.get("UNIVERSAL_DOWNLOADER_NOTIFY_SCRIPT", ""))
+SHARED_FEISHU_PY = Path(os.environ.get("UNIVERSAL_DOWNLOADER_FEISHU_NOTIFY_SCRIPT", ""))
 DEFAULT_CONFIG_PATH = Path(__file__).resolve().parents[2] / "config" / "config.json"
 
 _COOLDOWN_LOCK = threading.Lock()

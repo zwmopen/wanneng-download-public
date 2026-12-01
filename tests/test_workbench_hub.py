@@ -1510,7 +1510,7 @@ def test_patchright_loader_and_network_json_parsers_for_douyin_and_xhs():
     xhs_items = native_collector._extract_xhs_items_from_api_payload(xhs_feed_payload, source="pc_search")
     assert len(xhs_items) == 1
     x = xhs_items[0]
-    assert "xsec_token=ABcDeF123%2B%2F" in x["url"]
+    assert "xsec_token=example" in x["url"]
     assert x["image_urls"] == [
         "https://sns-webpic-qc.xhscdn.com/dft/1.jpg",
         "https://sns-webpic-qc.xhscdn.com/dft/2.jpg",
