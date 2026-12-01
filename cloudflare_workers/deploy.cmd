@@ -5,9 +5,6 @@ cd /d "%~dp0"
 
 set "WRANGLER_CMD="
 where wrangler >nul 2>nul && set "WRANGLER_CMD=wrangler"
-if "%WRANGLER_CMD%"=="" if exist "D:\AICode\工具开发\projects\second-brain-dashi\node_modules\.bin\wrangler.cmd" (
-  set "WRANGLER_CMD=D:\AICode\工具开发\projects\second-brain-dashi\node_modules\.bin\wrangler.cmd"
-)
 if "%WRANGLER_CMD%"=="" (
   set "WRANGLER_CMD=npx wrangler"
 )

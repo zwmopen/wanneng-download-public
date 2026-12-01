@@ -24,7 +24,7 @@ def test_extract_urls():
 def test_extract_long_urls():
     """测试长链接（xiaohongshu.com）提取"""
     text = """
-    https://www.xiaohongshu.com/explore/6a4dc64100000000220147df?xsec_token=CB8ns82QDJ4nkHiWJ_xCz5VrB6Pngw2UdacVqKbz8Qm2w%3D&xsec_source=app_share
+    https://www.xiaohongshu.com/explore/6a4dc64100000000220147df
     另一个 https://www.xiaohongshu.com/discovery/item/6a50b32f000000000603721e?xsec_token=xxx
     """
     urls = extract_urls_from_text(text)
