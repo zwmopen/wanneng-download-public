@@ -4,7 +4,7 @@ import io
 import json
 from pathlib import Path
 
-from universal_downloader.web import native_collector, workbench_store, ui_template
+from universal_downloader.web import native_collector, toolbox_store as workbench_store, ui_template
 
 
 def test_parse_juguang_payload_extracts_full_metrics_and_media():

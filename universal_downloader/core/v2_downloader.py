@@ -19,6 +19,7 @@ from .downloader import DELAY_MODES, extract_urls_from_text
 from .models import DownloadResult, NoteResult
 from .media_names import convert_image_file, media_filename, media_sort_key, normalize_stat_count
 from universal_downloader.storage import add_history, download_claim
+from universal_downloader.defaults import default_output_dir
 
 logger = logging.getLogger(__name__)
 
@@ -54,6 +55,7 @@ class LocalCliEngine:
             Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "UniversalDownloader" / "engines" / "XHS_Downloader",
             project_root / "vendor" / "XHS_Downloader",
             project_root.parent / "XHS_Downloader",
+            Path(r"D:\AICode\工具开发\projects\XHS_Downloader"),
         ])
         for path in candidates:
             path = path.expanduser().resolve()
@@ -395,7 +397,7 @@ class LocalCliEngine:
 class XhsV2Downloader:
     """逐条调用本地无水印引擎，支持批量、去重、延时与进度回调。"""
 
-    def __init__(self, output_dir: str = "./universal_downloads",
+    def __init__(self, output_dir: str = str(default_output_dir()),
                  delay: Tuple[float, float] = DELAY_MODES["cautious"],
                  on_progress: Optional[Callable] = None,
                  engine_home: Optional[str] = None,

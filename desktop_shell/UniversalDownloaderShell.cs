@@ -77,7 +77,7 @@ namespace UniversalDownloaderShell
                 if (NativeMethods.GetWindowText(hWnd, sb, 512) > 0)
                 {
                     string title = sb.ToString();
-                    if (title.Contains("万能下载器"))
+                    if (title.Contains("万能下载器") || title.Contains("万能采集器"))
                     {
                         NativeMethods.ShowWindow(hWnd, NativeMethods.SW_RESTORE);
                         NativeMethods.SetForegroundWindow(hWnd);
@@ -99,7 +99,10 @@ namespace UniversalDownloaderShell
         private readonly Label _splashLabel;
         private readonly Button _retryButton;
         private readonly string _projectRoot;
+        private readonly Queue<DateTime> _processFailureTimestamps = new Queue<DateTime>();
+        private CoreWebView2Environment _webViewEnv = null;
         private bool _navigatedToApp = false;
+        private bool _isRecoveringWebView = false;
         private static readonly HttpClient Http = new HttpClient { Timeout = TimeSpan.FromMilliseconds(900) };
 
         public MainForm()
@@ -200,42 +203,8 @@ namespace UniversalDownloaderShell
                 // Move the old WebView profile before launching Python so only
                 // one process owns the user-state migration at startup.
                 backendTask = EnsureBackendRunningAsync();
-                CoreWebView2Environment env = await CoreWebView2Environment.CreateAsync(null, userData, null);
-                await _webView.EnsureCoreWebView2Async(env);
-
-                _webView.CoreWebView2.Settings.AreDefaultScriptDialogsEnabled = true;
-                _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
-                _webView.CoreWebView2.Settings.AreDevToolsEnabled = true;
-
-                _webView.CoreWebView2.NewWindowRequested += delegate(object s, CoreWebView2NewWindowRequestedEventArgs args)
-                {
-                    if (!string.IsNullOrEmpty(args.Uri) && !args.Uri.StartsWith(BaseUrl, StringComparison.OrdinalIgnoreCase))
-                    {
-                        args.Handled = true;
-                        try { Process.Start(new ProcessStartInfo(args.Uri) { UseShellExecute = true }); } catch { }
-                    }
-                };
-
-                _webView.CoreWebView2.NavigationCompleted += delegate(object s, CoreWebView2NavigationCompletedEventArgs args)
-                {
-                    if (!_navigatedToApp)
-                    {
-                        return;
-                    }
-                    string currentUri = _webView.Source != null ? _webView.Source.ToString() : "";
-                    if (args.IsSuccess && currentUri.StartsWith(BaseUrl, StringComparison.OrdinalIgnoreCase))
-                    {
-                        _retryButton.Visible = false;
-                        _splashPanel.Visible = false;
-                    }
-                    else
-                    {
-                        _splashLabel.Text = "工作台页面加载失败（" + args.WebErrorStatus + "），请点击下方按钮重试。";
-                        _retryButton.Visible = true;
-                        _splashPanel.Visible = true;
-                        _splashPanel.BringToFront();
-                    }
-                };
+                _webViewEnv = await CoreWebView2Environment.CreateAsync(null, userData, null);
+                await InitializeCoreWebViewAsync();
             }
             catch (Exception ex)
             {
@@ -244,6 +213,150 @@ namespace UniversalDownloaderShell
             }
 
             await FinishConnectAndNavigateAsync(backendTask);
+        }
+
+        private async Task InitializeCoreWebViewAsync()
+        {
+            await _webView.EnsureCoreWebView2Async(_webViewEnv);
+
+            _webView.CoreWebView2.Settings.AreDefaultScriptDialogsEnabled = true;
+            _webView.CoreWebView2.Settings.IsStatusBarEnabled = false;
+            _webView.CoreWebView2.Settings.AreDevToolsEnabled = true;
+
+            _webView.CoreWebView2.NewWindowRequested += delegate(object s, CoreWebView2NewWindowRequestedEventArgs args)
+            {
+                if (!string.IsNullOrEmpty(args.Uri) && !args.Uri.StartsWith(BaseUrl, StringComparison.OrdinalIgnoreCase))
+                {
+                    args.Handled = true;
+                    try { Process.Start(new ProcessStartInfo(args.Uri) { UseShellExecute = true }); } catch { }
+                }
+            };
+
+            _webView.CoreWebView2.NavigationCompleted += delegate(object s, CoreWebView2NavigationCompletedEventArgs args)
+            {
+                if (!_navigatedToApp)
+                {
+                    return;
+                }
+                string currentUri = _webView.Source != null ? _webView.Source.ToString() : "";
+                if (args.IsSuccess && currentUri.StartsWith(BaseUrl, StringComparison.OrdinalIgnoreCase))
+                {
+                    _retryButton.Visible = false;
+                    _splashPanel.Visible = false;
+                }
+                else
+                {
+                    _splashLabel.Text = "工作台页面加载失败（" + args.WebErrorStatus + "），请点击下方按钮重试。";
+                    _retryButton.Visible = true;
+                    _splashPanel.Visible = true;
+                    _splashPanel.BringToFront();
+                }
+            };
+
+            _webView.CoreWebView2.ProcessFailed += delegate(object s, CoreWebView2ProcessFailedEventArgs args)
+            {
+                if (IsDisposed || _webView == null || _webView.IsDisposed)
+                {
+                    return;
+                }
+                if (InvokeRequired)
+                {
+                    try
+                    {
+                        BeginInvoke((MethodInvoker)delegate { HandleWebViewProcessFailed(args); });
+                    }
+                    catch { }
+                    return;
+                }
+                HandleWebViewProcessFailed(args);
+            };
+        }
+
+        private void HandleWebViewProcessFailed(CoreWebView2ProcessFailedEventArgs args)
+        {
+            if (IsDisposed || _webView == null || _webView.IsDisposed)
+            {
+                return;
+            }
+
+            CoreWebView2ProcessFailedKind kind = args != null
+                ? args.ProcessFailedKind
+                : CoreWebView2ProcessFailedKind.UnknownProcessExited;
+
+            // Non-rendering auxiliary processes usually self-heal inside WebView2.
+            if (kind == CoreWebView2ProcessFailedKind.GpuProcessExited ||
+                kind == CoreWebView2ProcessFailedKind.UtilityProcessExited ||
+                kind == CoreWebView2ProcessFailedKind.SandboxHelperProcessExited ||
+                kind == CoreWebView2ProcessFailedKind.PpapiPluginProcessExited ||
+                kind == CoreWebView2ProcessFailedKind.PpapiBrokerProcessExited)
+            {
+                return;
+            }
+
+            DateTime now = DateTime.UtcNow;
+            while (_processFailureTimestamps.Count > 0 && (now - _processFailureTimestamps.Peek()).TotalSeconds > 60.0)
+            {
+                _processFailureTimestamps.Dequeue();
+            }
+
+            if (_processFailureTimestamps.Count >= 3)
+            {
+                _navigatedToApp = false;
+                _splashLabel.Text = "工作台渲染内核 60 秒内连续异常（" + kind + "），已停止自动刷新，请点击下方按钮手动恢复。";
+                _retryButton.Visible = true;
+                _splashPanel.Visible = true;
+                _splashPanel.BringToFront();
+                return;
+            }
+
+            _processFailureTimestamps.Enqueue(now);
+
+            _navigatedToApp = false;
+            _splashLabel.Text = "工作台页面进程异常（" + kind + "），正在自动恢复加载…（60秒内第 " + _processFailureTimestamps.Count + "/3 次）";
+            _retryButton.Visible = false;
+            _splashPanel.Visible = true;
+            _splashPanel.BringToFront();
+            ScheduleDelayedRecovery(kind == CoreWebView2ProcessFailedKind.BrowserProcessExited);
+        }
+
+        private async void ScheduleDelayedRecovery(bool browserExited)
+        {
+            if (_isRecoveringWebView || IsDisposed)
+            {
+                return;
+            }
+            _isRecoveringWebView = true;
+            try
+            {
+                await Task.Delay(500);
+                if (IsDisposed || _webView == null || _webView.IsDisposed)
+                {
+                    return;
+                }
+                if (browserExited || _webView.CoreWebView2 == null)
+                {
+                    if (_webViewEnv != null)
+                    {
+                        await InitializeCoreWebViewAsync();
+                    }
+                }
+                await ConnectAndNavigateAsync();
+            }
+            catch (Exception ex)
+            {
+                if (!IsDisposed)
+                {
+                    _navigatedToApp = false;
+                    _splashLabel.Text = "工作台自动恢复失败（" + ex.Message + "），请点击下方按钮手动重试。";
+                    _retryButton.Visible = true;
+                    _splashPanel.Visible = true;
+                    _splashPanel.BringToFront();
+                }
+            }
+            finally
+            {
+                _isRecoveringWebView = false;
+            }
         }
 
         private async Task ConnectAndNavigateAsync()
@@ -264,8 +377,32 @@ namespace UniversalDownloaderShell
                 return;
             }
 
-            _navigatedToApp = true;
-            _webView.CoreWebView2.Navigate(BaseUrl);
+            try
+            {
+                if (_webView.CoreWebView2 == null && _webViewEnv != null)
+                {
+                    await InitializeCoreWebViewAsync();
+                }
+                if (_webView.CoreWebView2 == null)
+                {
+                    _navigatedToApp = false;
+                    _splashLabel.Text = "WebView2 内核未就绪，请点击下方按钮重试。";
+                    _retryButton.Visible = true;
+                    _splashPanel.Visible = true;
+                    _splashPanel.BringToFront();
+                    return;
+                }
+                _navigatedToApp = true;
+                _webView.CoreWebView2.Navigate(BaseUrl);
+            }
+            catch (Exception ex)
+            {
+                _navigatedToApp = false;
+                _splashLabel.Text = "工作台导航失败（" + ex.Message + "），请点击下方按钮重试。";
+                _retryButton.Visible = true;
+                _splashPanel.Visible = true;
+                _splashPanel.BringToFront();
+            }
         }
 
         private async Task<bool> EnsureBackendRunningAsync()

@@ -4,6 +4,8 @@ import sys
 import argparse
 from pathlib import Path
 
+from universal_downloader.defaults import default_output_dir
+
 
 def main():
     # Windows 旧式控制台可能使用 GBK；上游标题包含生僻字符时仍应安全显示。
@@ -41,8 +43,8 @@ def main():
     )
     parser.add_argument("urls", nargs="*", help="支持平台的公开链接或分享文本")
     parser.add_argument("-f", "--file", help="从文件读取链接")
-    parser.add_argument("-o", "--output", default="./universal_downloads",
-                        help="保存目录 (默认: ./universal_downloads)")
+    parser.add_argument("-o", "--output", default=str(default_output_dir()),
+                        help="保存目录 (默认: 正在采集目录)")
     parser.add_argument("--mode", default="auto",
                         choices=["auto", "fast", "normal", "cautious", "slow", "very-slow"],
                         help="延迟模式 (默认: auto)")
@@ -52,8 +54,8 @@ def main():
                         help="XHS_Downloader 本地目录（通常无需填写）")
     parser.add_argument("--timeout", type=int, default=300,
                         help="每条笔记最大等待秒数（默认: 300）")
-    parser.add_argument("--image-format", choices=["jpg", "png", "keep"], default="keep",
-                        help="图片输出格式（默认: 保持原格式）")
+    parser.add_argument("--image-format", choices=["jpg", "png", "keep"], default="jpg",
+                        help="图片输出格式（默认: jpg）")
     parser.add_argument("--max-images", type=int, default=15,
                         help="单篇笔记最大图片数上限（默认: 15，超过则前置熔断拒绝下载）")
     args = parser.parse_args()

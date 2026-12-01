@@ -11,18 +11,19 @@ from .models import DownloadResult, NoteResult
 from .pacing import AdaptiveRetryPolicy, blocking_failure_kind
 from .platforms import detect_platform
 from universal_downloader.storage import download_claim
+from universal_downloader.defaults import default_output_dir
 from .v2_downloader import LocalCliEngine
 
 
 class UnifiedDownloader:
     def __init__(
         self,
-        output_dir="./downloads",
+        output_dir=str(default_output_dir()),
         delay=(8, 15),
         on_progress=None,
         engine_home=None,
         timeout=300,
-        image_format="keep",
+        image_format="jpg",
         max_images=15,
         engines=None,
         adaptive=False,

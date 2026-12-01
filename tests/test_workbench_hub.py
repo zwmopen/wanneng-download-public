@@ -6,7 +6,7 @@ from http.server import HTTPServer
 from urllib.request import Request, urlopen
 
 from universal_downloader.web import app as web_app
-from universal_downloader.web import workbench_store
+from universal_downloader.web import toolbox_store as workbench_store
 
 
 def _post_json(url, payload):
@@ -1158,7 +1158,9 @@ def test_ai_job_terminal_partial_and_unknown_states_are_not_shown_as_running():
     assert by_id["complete"] == "成功"
 
 
-def test_clipboard_queue_failures_join_artwork_history_with_staged_facts(tmp_path):
+def test_clipboard_queue_failures_join_artwork_history_with_staged_facts(monkeypatch, tmp_path):
+    monkeypatch.setenv("UNIVERSAL_DOWNLOADER_WORKBENCH_FILE", str(tmp_path / "workbench_hub.json"))
+    monkeypatch.setattr(workbench_store, "user_state_dir", lambda: tmp_path)
     staged = tmp_path / "待补下载素材" / "评17-赞835-江浙沪周边九大赏秋城市｜宝藏地推荐-江浙沪定制游"
     staged.mkdir(parents=True)
     for name in ("P1-封面.png", "P2-内页1.png", "P3-内页2.png"):
@@ -1196,6 +1198,7 @@ def test_clipboard_queue_failures_join_artwork_history_with_staged_facts(tmp_pat
             },
         ],
         material_roots=[staged.parent],
+        bridge_dir=tmp_path / "bridge",
     )
 
     by_url = {row["url"]: row for row in listed["items"]}
@@ -1870,3 +1873,20 @@ def test_external_mcp_import_keeps_only_https_xhs_media_cdn_urls():
     assert row["image_urls"] == ["https://sns-img.xhscdn.com/ok.jpg"]
     assert row["cover_url"] == "https://sns-img.xhscdn.com/ok.jpg"
     assert row["video_url"] == ""
+
+
+def test_workbench_store_compat_alias_and_region_shelf_routing(tmp_path):
+    from universal_downloader.web import toolbox_store, workbench_store as compat_store
+    import material_ingestor as mi
+
+    assert compat_store is toolbox_store
+
+    plain_month = tmp_path / "12月"
+    plain_month.mkdir()
+    dirs = {"theme": tmp_path / "00-主题合集"}
+    assert mi._shelf_target_dir(plain_month, "精准流量", "衢州", "pkg1", dirs, disk_bucket="团建精准") == plain_month / "pkg1"
+
+    (plain_month / "江浙沪周边").mkdir()
+    assert mi._shelf_target_dir(plain_month, "精准流量", "衢州", "pkg1", dirs, disk_bucket="团建精准") == plain_month / "衢州" / "pkg1"
+    assert mi._shelf_target_dir(plain_month, "精准流量", "大合集", "pkg2", dirs, disk_bucket="团建精准") == plain_month / "江浙沪周边" / "pkg2"
+    assert mi._shelf_target_dir(plain_month, "精准流量", "", "pkg3", dirs, disk_bucket="团建精准") == plain_month / "江浙沪周边" / "pkg3"

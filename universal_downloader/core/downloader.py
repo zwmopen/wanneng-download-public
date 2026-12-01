@@ -25,6 +25,7 @@ import requests
 
 from .models import NoteResult
 from universal_downloader.storage import add_history, download_claim
+from universal_downloader.defaults import default_output_dir
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +77,7 @@ def extract_urls_from_text(text: str) -> List[str]:
 class XhsDownloader:
     """小红书笔记下载器"""
 
-    def __init__(self, output_dir: str = "./universal_downloads",
+    def __init__(self, output_dir: str = str(default_output_dir()),
                  delay: Tuple[float, float] = (2, 5),
                  on_progress: Optional[Callable] = None,
                  max_images: int = 15):

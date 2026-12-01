@@ -13,6 +13,7 @@ def configure_engine_home(executable=None):
         Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "UniversalDownloader" / "engines" / "XHS_Downloader",
         app_dir / "XHS_Downloader",
         app_dir.parent / "XHS_Downloader",
+        Path(r"D:\AICode\工具开发\projects\XHS_Downloader"),
     )
     for candidate in candidates:
         if (candidate / "main.py").is_file() and (candidate / "source").is_dir():

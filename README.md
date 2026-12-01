@@ -2,7 +2,11 @@
 
 一款**本地优先、开箱即用、全面开放**的多平台内容采集与无水印素材下载工作台，面向个人创作者、运营团队与 AI 自动化工作流：**小红书 / 抖音内置持久化浏览器采集 · 公开媒体无水印直解 · 剪贴板后台无感入队 · 智能月份硬链接归档 · 飞书开放通知 · AI HTTP / OpenAPI 联动**。
 
-当前源码版本：**v5.0.0（开发中，尚未发布）** · [历史发布说明](docs/RELEASE-NOTES-4.1.0.md) · [版本历史](CHANGELOG.md) · [使用手册](使用手册.md) · [源码仓库](https://github.com/zwmopen/wanneng-download)
+当前源码版本：**v5.0.0（开发中，尚未发布）**
+
+默认采集与下载目录：`D:\江湖有旅人\03-生产车间\01-原料库\02-图文原料\_-正在采集`（隐藏目录，手机相册与普通素材扫描默认跳过）。
+
+[历史发布说明](docs/RELEASE-NOTES-4.1.0.md) · [版本历史](CHANGELOG.md) · [使用手册](使用手册.md) · [源码仓库](https://github.com/zwmopen/wanneng-download)
 
 > 本地工作台与媒体默认保存在本机。用户状态目录为 `~/.universal-downloader/`，Windows 设置和下载历史为 `%LOCALAPPDATA%/UniversalDownloader/`；下载位置以设置为准。媒体解析会请求对应平台，飞书通知、更新检查和可选云端兜底按配置访问外部服务。
 >

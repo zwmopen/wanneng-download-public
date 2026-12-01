@@ -11,6 +11,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from universal_downloader.defaults import default_output_dir
+
 
 _LOCK = threading.Lock()
 _CLAIM_LOCKS = {}
@@ -399,11 +401,11 @@ def update_history_location(download_url, note_id, title, save_dir):
 
 def load_settings():
     defaults = {
-        "output_dir": str(Path.home() / "Downloads"),
+        "output_dir": str(default_output_dir()),
         "mode": "auto",
         "auto_update": True,
         "theme": "neo",
-        "image_format": "keep",
+        "image_format": "jpg",
     }
     with _LOCK:
         value = _read_json(settings_path(), {})
@@ -415,7 +417,7 @@ def load_settings():
 def _normalize_settings(value):
     output_dir = value.get("output_dir")
     if not isinstance(output_dir, str) or not output_dir.strip():
-        output_dir = str(Path.home() / "Downloads")
+        output_dir = str(default_output_dir())
     mode = value.get("mode")
     image_format = value.get("image_format")
     return {
@@ -425,7 +427,7 @@ def _normalize_settings(value):
         if isinstance(value.get("auto_update"), bool)
         else True,
         "theme": "glass" if value.get("theme") == "glass" else "neo",
-        "image_format": image_format if image_format in _FORMATS else "keep",
+        "image_format": image_format if image_format in _FORMATS else "jpg",
     }
 
 

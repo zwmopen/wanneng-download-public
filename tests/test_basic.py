@@ -4,6 +4,8 @@ import tempfile
 import json
 import threading
 from pathlib import Path
+
+from universal_downloader.defaults import default_output_dir
 from types import SimpleNamespace
 from unittest.mock import patch
 from urllib.request import Request, urlopen
@@ -24,7 +26,7 @@ def test_extract_urls():
 def test_extract_long_urls():
     """测试长链接（xiaohongshu.com）提取"""
     text = """
-    https://www.xiaohongshu.com/explore/6a4dc64100000000220147df
+    https://www.xiaohongshu.com/explore/6a4dc64100000000220147df?xsec_token=CB8ns82QDJ4nkHiWJ_xCz5VrB6Pngw2UdacVqKbz8Qm2w%3D&xsec_source=app_share
     另一个 https://www.xiaohongshu.com/discovery/item/6a50b32f000000000603721e?xsec_token=xxx
     """
     urls = extract_urls_from_text(text)
@@ -203,7 +205,7 @@ def test_web_job_api():
         page = urlopen(root + "/", timeout=5).read().decode("utf-8")
         assert 'data-theme="neo"' in page
         assert "universal-downloader-theme" in page
-        assert json.dumps(str(Path.home() / "Downloads"), ensure_ascii=False) in page
+        assert json.dumps(str(default_output_dir()), ensure_ascii=False) in page
         assert "universal-downloader-active-download-job" in page
         assert "正在直连高速解析并下载" not in page
         assert 'id="settingsPanel"' in page
@@ -275,11 +277,11 @@ def test_invalid_persisted_settings_fall_back_without_crashing():
             encoding="utf-8",
         )
         settings = load_settings()
-        assert settings["output_dir"] == str(Path.home() / "Downloads")
+        assert settings["output_dir"] == str(default_output_dir())
         assert settings["mode"] == "auto"
         assert settings["auto_update"] is True
         assert settings["theme"] == "neo"
-        assert settings["image_format"] == "keep"
+        assert settings["image_format"] == "jpg"
 
 
 def test_desktop_worker_delivers_background_exception_to_ui(monkeypatch, tmp_path):

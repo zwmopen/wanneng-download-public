@@ -187,7 +187,7 @@ def test_single_work_ui_lists_all_supported_platforms():
 
 def test_job_summary_returns_readable_title_and_artworks_include_source_fields(monkeypatch, tmp_path):
     from universal_downloader.web import app as web_app
-    from universal_downloader.web import workbench_store
+    from universal_downloader.web import toolbox_store as workbench_store
 
     monkeypatch.setenv("UNIVERSAL_DOWNLOADER_WORKBENCH_FILE", str(tmp_path / "workbench_hub.json"))
 

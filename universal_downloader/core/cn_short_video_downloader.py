@@ -111,7 +111,7 @@ def _format_ts(ts) -> str:
 class CnShortVideoEngine:
     """Download public works from Kuaishou, Weibo, Toutiao, Pipixia, Pipigx, Zuiyou, Doubao & Jimeng."""
 
-    def __init__(self, timeout: int = 60, image_format: str = "keep"):
+    def __init__(self, timeout: int = 60, image_format: str = "jpg"):
         self.timeout = timeout
         self.image_format = image_format
 

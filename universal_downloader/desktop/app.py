@@ -15,6 +15,7 @@ from universal_downloader.core.downloader import DELAY_MODES, extract_urls_from_
 from universal_downloader.core.v2_downloader import EngineNotReady
 from universal_downloader.core.unified_downloader import UnifiedDownloader
 from universal_downloader.storage import load_settings, save_settings
+from universal_downloader.defaults import default_output_dir
 
 
 RELEASE_API = "https://api.github.com/repos/zwmopen/wanneng-download/releases/latest"
@@ -185,7 +186,7 @@ class SettingsDialog(ctk.CTkToplevel):
             self.folder_entry.insert(0, selected)
 
     def save(self):
-        folder = self.folder_entry.get().strip() or str(Path.home() / "Downloads")
+        folder = self.folder_entry.get().strip() or str(default_output_dir())
         self.master_app.settings = save_settings({
             "output_dir": folder,
             "mode": MODE_LABELS[self.mode_menu.get()],

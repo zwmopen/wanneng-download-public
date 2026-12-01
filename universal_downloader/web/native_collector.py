@@ -18,11 +18,12 @@ import shutil
 import socket
 import threading
 import time
-from concurrent.futures import Future
+from concurrent.futures import Future, TimeoutError as FuturesTimeoutError
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple
 from urllib.parse import parse_qs, quote, urlsplit
 from universal_downloader.storage import user_state_dir
+from universal_downloader.defaults import default_output_dir
 
 
 DEFAULT_TITLE_TEMPLATE = "评{comments}-藏{favorites}-赞{likes}-{title}-{author}-{publish_time}"
@@ -1449,11 +1450,63 @@ def _attach_response_collector(
     return captured, stats, _detach
 
 
+_EXCLUDED_APP_WINDOW_TITLES = ("万能下载器", "万能采集器")
+
+
+def _current_desktop_name() -> str:
+    """Return the current Win32 thread desktop name, or '' on non-Windows/error."""
+    if os.name != "nt":
+        return ""
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.windll.kernel32
+        user32 = ctypes.windll.user32
+        kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+        user32.GetThreadDesktop.argtypes = [wintypes.DWORD]
+        user32.GetThreadDesktop.restype = wintypes.HANDLE
+        user32.GetUserObjectInformationW.argtypes = [
+            wintypes.HANDLE,
+            ctypes.c_int,
+            ctypes.c_void_p,
+            wintypes.DWORD,
+            ctypes.POINTER(wintypes.DWORD),
+        ]
+        user32.GetUserObjectInformationW.restype = wintypes.BOOL
+
+        h_desk = user32.GetThreadDesktop(kernel32.GetCurrentThreadId())
+        if not h_desk:
+            return ""
+        buf = ctypes.create_unicode_buffer(256)
+        needed = wintypes.DWORD(0)
+        ok = user32.GetUserObjectInformationW(h_desk, 2, buf, ctypes.sizeof(buf), ctypes.byref(needed))
+        if not ok:
+            return ""
+        return str(buf.value or "").strip()
+    except Exception:
+        return ""
+
+
+def _is_interactive_desktop(desktop_name: Optional[str] = None) -> bool:
+    """Return True when running on an interactive user-visible desktop."""
+    if os.name != "nt":
+        return True
+    name = _current_desktop_name() if desktop_name is None else str(desktop_name or "").strip()
+    if not name:
+        return False
+    return name.lower() == "default"
+
+
 def _find_browser_hwnd(user32: Any, wintypes: Any, title_hint: str = "") -> int:
     import ctypes
 
     clean_hint = (title_hint or "").strip()[:36]
     matched: List[int] = []
+    fallback: List[int] = []
+
+    def _is_excluded_title(title: str) -> bool:
+        return any(tok in title for tok in _EXCLUDED_APP_WINDOW_TITLES)
 
     @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
     def _cb(hwnd, _lp):
@@ -1462,7 +1515,7 @@ def _find_browser_hwnd(user32: Any, wintypes: Any, title_hint: str = "") -> int:
         tbuf = ctypes.create_unicode_buffer(256)
         user32.GetWindowTextW(hwnd, tbuf, 256)
         title = tbuf.value.strip()
-        if not title or "万能下载器" in title:
+        if not title or _is_excluded_title(title):
             return True
         cbuf = ctypes.create_unicode_buffer(128)
         user32.GetClassNameW(hwnd, cbuf, 128)
@@ -1472,6 +1525,8 @@ def _find_browser_hwnd(user32: Any, wintypes: Any, title_hint: str = "") -> int:
             matched.insert(0, hwnd)
         elif any(tok in title for tok in ("抖音", "小红书", "哔哩哔哩", "bilibili", "verify", "captcha", "about:blank", "新标签页", "New Tab")):
             matched.append(hwnd)
+        else:
+            fallback.append(hwnd)
         return True
 
     user32.EnumWindows(_cb, 0)
@@ -1480,10 +1535,13 @@ def _find_browser_hwnd(user32: Any, wintypes: Any, title_hint: str = "") -> int:
         if fg:
             tbuf = ctypes.create_unicode_buffer(256)
             user32.GetWindowTextW(fg, tbuf, 256)
+            fg_title = tbuf.value.strip()
             cbuf = ctypes.create_unicode_buffer(128)
             user32.GetClassNameW(fg, cbuf, 128)
-            if cbuf.value == "Chrome_WidgetWin_1" and "万能下载器" not in tbuf.value:
+            if cbuf.value == "Chrome_WidgetWin_1" and fg_title and not _is_excluded_title(fg_title):
                 matched.append(fg)
+    if not matched and fallback:
+        matched.extend(fallback)
     return matched[0] if matched else 0
 
 
@@ -1637,7 +1695,7 @@ class NativeBrowserCollector:
         self._active_profile = "custom" if self._explicit_profile else "default"
         if not self._explicit_profile:
             try:
-                from universal_downloader.web import workbench_store
+                from universal_downloader.web import toolbox_store as workbench_store
                 sw = (workbench_store.get_settings() or {}).get("software") or {}
                 saved_prof = str(sw.get("browser_profile") or "default").strip() or "default"
                 if saved_prof != "default" and self._profile_dir_for(saved_prof).exists():
@@ -1652,6 +1710,7 @@ class NativeBrowserCollector:
         self._state_lock = threading.Lock()
         self._cmd_queue: queue.Queue = queue.Queue()
         self._worker_started = False
+        self._worker_thread: Optional[threading.Thread] = None
         self._worker_lock = threading.Lock()
         self._pw = None
         self._context = None
@@ -1661,6 +1720,10 @@ class NativeBrowserCollector:
         self._driver_used = _detected_driver_name()
         self._active_platform = "douyin"
         self._busy = False
+        self._busy_started_mono = 0.0
+        self._last_progress_mono = 0.0
+        self._busy_token = 0
+        self._worker_stuck = False
         self._verification_required = False
         self._cancel_event = threading.Event()
         self._paused_job: Optional[Dict[str, Any]] = None
@@ -1837,15 +1900,27 @@ class NativeBrowserCollector:
     # ── Worker thread plumbing (Playwright sync API thread-safety) ────
     def _ensure_worker(self) -> None:
         with self._worker_lock:
-            if self._worker_started:
+            if self._worker_started and self._worker_thread is not None and self._worker_thread.is_alive():
                 return
             self._worker_started = True
-            t = threading.Thread(target=self._worker_loop, daemon=True, name="native-browser-worker")
+            cmd_q = self._cmd_queue
+            t = threading.Thread(
+                target=self._worker_loop,
+                args=(cmd_q,),
+                daemon=True,
+                name="native-browser-worker",
+            )
+            self._worker_thread = t
             t.start()
 
-    def _worker_loop(self) -> None:
-        while True:
-            fn, fut = self._cmd_queue.get()
+    def _worker_loop(self, cmd_q: Optional[queue.Queue] = None) -> None:
+        q = cmd_q if cmd_q is not None else self._cmd_queue
+        while q is self._cmd_queue:
+            fn, fut = q.get()
+            if fn is None:
+                if fut is not None and not fut.done():
+                    fut.set_result(None)
+                break
             try:
                 res = fn()
                 fut.set_result(res)
@@ -1856,7 +1931,15 @@ class NativeBrowserCollector:
         self._ensure_worker()
         fut: Future = Future()
         self._cmd_queue.put((fn, fut))
-        return fut.result(timeout=timeout)
+        try:
+            res = fut.result(timeout=timeout)
+            with self._state_lock:
+                self._worker_stuck = False
+            return res
+        except (FuturesTimeoutError, TimeoutError):
+            with self._state_lock:
+                self._worker_stuck = True
+            raise
 
     def _close_browser_in_worker(self) -> None:
         try:
@@ -2053,7 +2136,32 @@ class NativeBrowserCollector:
     # ── Public engine controls ────────────────────────────────────────
     def get_capabilities(self) -> Dict[str, Any]:
         profiles = self.list_profiles()
+        desktop_name = _current_desktop_name()
+        interactive_desktop = _is_interactive_desktop(desktop_name)
+        now_m = time.monotonic()
+        with self._worker_lock:
+            worker_alive = bool(
+                self._worker_started
+                and self._worker_thread is not None
+                and self._worker_thread.is_alive()
+            )
+            try:
+                queue_depth = int(self._cmd_queue.qsize())
+            except Exception:
+                queue_depth = 0
         with self._state_lock:
+            busy = bool(self._busy)
+            busy_seconds = (
+                round(max(0.0, now_m - self._busy_started_mono), 2)
+                if busy and self._busy_started_mono > 0
+                else 0.0
+            )
+            if busy:
+                ref_mono = self._last_progress_mono or self._busy_started_mono
+                idle_seconds = round(max(0.0, now_m - ref_mono), 2) if ref_mono > 0 else 0.0
+            else:
+                idle_seconds = 0.0
+            stalled = bool(busy and idle_seconds > 180.0)
             return {
                 "available": True,
                 "status": "online",
@@ -2066,7 +2174,15 @@ class NativeBrowserCollector:
                 "age_seconds": 0.0,
                 "active_platform": self._active_platform,
                 "verification_required": self._verification_required,
-                "busy": self._busy,
+                "busy": busy,
+                "worker_alive": worker_alive,
+                "worker_stuck": bool(self._worker_stuck),
+                "queue_depth": queue_depth,
+                "busy_seconds": busy_seconds,
+                "idle_seconds": idle_seconds,
+                "stalled": stalled,
+                "desktop_name": desktop_name,
+                "interactive_desktop": interactive_desktop,
                 "keyword_progress": dict(self._keyword_progress),
                 "rule_health": {k: dict(v) for k, v in self._rule_health.items()},
                 "supports": {
@@ -2076,6 +2192,64 @@ class NativeBrowserCollector:
                     "juguang_keyword": True,
                 },
             }
+
+    def recover_engine(self, force_close: bool = True) -> Dict[str, Any]:
+        """Cancel any active task, recover or restart a stuck worker, and reset collector state."""
+        self._cancel_event.set()
+        closed_cleanly = False
+        restarted_worker = False
+        if force_close:
+            with self._worker_lock:
+                started = bool(self._worker_started)
+                worker_thread = self._worker_thread
+                stuck = bool(self._worker_stuck)
+            if started:
+                if worker_thread is None or worker_thread.is_alive():
+                    try:
+                        self._call_browser(self._close_browser_in_worker, timeout=2.0 if stuck else 4.0)
+                        closed_cleanly = True
+                    except Exception:
+                        closed_cleanly = False
+                if not closed_cleanly:
+                    with self._worker_lock:
+                        old_q = self._cmd_queue
+                        self._cmd_queue = queue.Queue()
+                        try:
+                            old_q.put_nowait((None, None))
+                        except Exception:
+                            pass
+                        self._worker_started = False
+                        self._worker_thread = None
+                        self._pw = None
+                        self._context = None
+                        self._page = None
+                        self._cdp = None
+                    self._ensure_worker()
+                    restarted_worker = True
+
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        with self._state_lock:
+            self._busy_token += 1
+            self._busy = False
+            self._busy_started_mono = 0.0
+            self._last_progress_mono = 0.0
+            self._verification_required = False
+            self._paused_job = None
+            self._worker_stuck = False
+            self._keyword_progress = {
+                "phase": "idle",
+                "status": "recovered",
+                "message": "采集引擎已恢复就绪",
+                "updated_at": now_str,
+            }
+        self._cancel_event.clear()
+        return {
+            "status": "ok",
+            "restarted_worker": restarted_worker,
+            "closed_browser": closed_cleanly,
+            "capabilities": self.get_capabilities(),
+            "message": "采集引擎已重置并恢复就绪" if restarted_worker else "采集引擎状态已恢复就绪",
+        }
 
     def start_engine(self, platform: str = "douyin", proxy_url: str = "") -> Dict[str, Any]:
         plat = _normalize_collector_platform(platform)
@@ -2177,6 +2351,27 @@ class NativeBrowserCollector:
         with self._state_lock:
             self._keyword_progress.update(patch)
             self._keyword_progress["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._last_progress_mono = time.monotonic()
+
+    def _begin_busy(self, platform: str, progress: Optional[Dict[str, Any]] = None) -> int:
+        now_m = time.monotonic()
+        with self._state_lock:
+            self._active_platform = platform
+            self._busy = True
+            self._busy_token += 1
+            self._busy_started_mono = now_m
+            self._last_progress_mono = now_m
+            self._worker_stuck = False
+            self._verification_required = False
+            if progress is not None:
+                self._keyword_progress = progress
+            return self._busy_token
+
+    def _end_busy(self, token: int) -> None:
+        with self._state_lock:
+            if self._busy_token == token:
+                self._busy = False
+                self._busy_started_mono = 0.0
 
     def collect_douyin_keyword(
         self,
@@ -2211,11 +2406,9 @@ class NativeBrowserCollector:
         target = MAX_SEARCH_CANDIDATES if all_results or int(count) == 0 else max(1, min(MAX_SEARCH_CANDIDATES, int(count)))
 
         self._cancel_event.clear()
-        with self._state_lock:
-            self._active_platform = "douyin"
-            self._busy = True
-            self._verification_required = False
-            self._keyword_progress = {
+        busy_token = self._begin_busy(
+            "douyin",
+            {
                 "phase": "starting",
                 "status": "running",
                 "keyword": kw,
@@ -2228,7 +2421,8 @@ class NativeBrowserCollector:
                 "keywords_total": 1,
                 "message": f"正在打开抖音搜索列表：【{kw}】",
                 "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            }
+            },
+        )
 
         search_url = _build_douyin_search_url(
             kw,
@@ -2467,15 +2661,15 @@ class NativeBrowserCollector:
 
             download_items: List[Dict[str, Any]] = []
             total_media = 0
-            if direct_download:
-                from universal_downloader.web import workbench_store
+            if direct_download and not self._cancel_event.is_set():
+                from universal_downloader.web import toolbox_store as workbench_store
 
                 dl_cfg = {
                     "image_format": image_format or "jpg",
                     "title_template": title_template or DEFAULT_TITLE_TEMPLATE,
                     "set_file_time_to_publish": bool(set_file_time),
                 }
-                base_out = output_dir or str(Path.home() / "Downloads")
+                base_out = output_dir or str(default_output_dir())
                 for pos, row in enumerate(candidates_out, 1):
                     if self._cancel_event.is_set():
                         break
@@ -2550,8 +2744,7 @@ class NativeBrowserCollector:
                 detach_listener()
             except Exception:
                 pass
-            with self._state_lock:
-                self._busy = False
+            self._end_busy(busy_token)
 
     def collect_douyin_homepage(
         self,
@@ -2574,10 +2767,7 @@ class NativeBrowserCollector:
         skip_set = {str(x).strip() for x in (skip_ids or []) if str(x).strip()}
         limit = max(1, min(50, int(max_works or 10)))
         self._cancel_event.clear()
-        with self._state_lock:
-            self._active_platform = "douyin"
-            self._busy = True
-            self._verification_required = False
+        busy_token = self._begin_busy("douyin")
 
         api_cards: Dict[str, Dict[str, Any]] = {}
         dom_ids: Set[str] = set()
@@ -2595,6 +2785,8 @@ class NativeBrowserCollector:
                 deadline = time.monotonic() + 20.0
                 latest: Dict[str, Any] = {}
                 while time.monotonic() < deadline:
+                    if self._cancel_event.is_set():
+                        return latest
                     snap = page.evaluate(_DOUYIN_AUTHOR_SNAPSHOT_SCRIPT)
                     if isinstance(snap, dict):
                         latest = snap
@@ -2625,6 +2817,8 @@ class NativeBrowserCollector:
 
             items_by_id: Dict[str, Dict[str, Any]] = {}
             for _ in range(10):
+                if self._cancel_event.is_set():
+                    break
                 if isinstance(snap, dict):
                     for it in (snap.get("items") or []):
                         if isinstance(it, dict) and it.get("id"):
@@ -2668,15 +2862,17 @@ class NativeBrowserCollector:
             links = [str(it.get("url") or "") for it in chosen if it.get("url")]
             download_items: List[Dict[str, Any]] = []
             total_media = 0
-            if direct_download and chosen:
-                from universal_downloader.web import workbench_store
+            if direct_download and chosen and not self._cancel_event.is_set():
+                from universal_downloader.web import toolbox_store as workbench_store
                 dl_cfg = {
                     "image_format": image_format or "jpg",
                     "title_template": title_template or DEFAULT_TITLE_TEMPLATE,
                     "set_file_time_to_publish": bool(set_file_time),
                 }
-                base_out = output_dir or str(Path.home() / "Downloads")
+                base_out = output_dir or str(default_output_dir())
                 for row in chosen:
+                    if self._cancel_event.is_set():
+                        break
                     try:
                         info, _ = workbench_store._download_single_artwork_row(row, base_out, download_settings=dl_cfg)
                         if info:
@@ -2713,8 +2909,7 @@ class NativeBrowserCollector:
                 detach_listener()
             except Exception:
                 pass
-            with self._state_lock:
-                self._busy = False
+            self._end_busy(busy_token)
 
     def _enrich_xhs_note_detail_in_worker(self, page: Any, item: Dict[str, Any]) -> Dict[str, Any]:
         """Open XHS note URL (preserving xsec_token) to capture all high-res images & LivePhotos."""
@@ -2766,14 +2961,14 @@ class NativeBrowserCollector:
         title_template: str,
         set_file_time: bool,
     ) -> Tuple[List[Dict[str, Any]], int]:
-        from universal_downloader.web import workbench_store
+        from universal_downloader.web import toolbox_store as workbench_store
 
         dl_cfg = {
             "image_format": image_format or "jpg",
             "title_template": title_template or DEFAULT_TITLE_TEMPLATE,
             "set_file_time_to_publish": bool(set_file_time),
         }
-        base_out = output_dir or str(Path.home() / "Downloads")
+        base_out = output_dir or str(default_output_dir())
         download_items: List[Dict[str, Any]] = []
         total_media = 0
         for pos, row in enumerate(chosen, 1):
@@ -2852,11 +3047,9 @@ class NativeBrowserCollector:
         skip_set = {str(x).strip() for x in (skip_ids or []) if str(x).strip()}
         target = MAX_SEARCH_CANDIDATES if int(count or 0) == 0 else max(1, min(200, int(count or 20)))
         self._cancel_event.clear()
-        with self._state_lock:
-            self._active_platform = "xiaohongshu"
-            self._busy = True
-            self._verification_required = False
-            self._keyword_progress = {
+        busy_token = self._begin_busy(
+            "xiaohongshu",
+            {
                 "phase": "starting",
                 "status": "running",
                 "keyword": kw,
@@ -2867,7 +3060,8 @@ class NativeBrowserCollector:
                 "downloaded": 0,
                 "message": f"正在打开小红书搜索：{kw}",
                 "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            }
+            },
+        )
         search_url = f"https://www.xiaohongshu.com/search_result?keyword={quote(kw, safe='')}&source=web_search_result_notes"
         api_cards: Dict[str, Dict[str, Any]] = {}
         dom_ids: Set[str] = set()
@@ -2885,6 +3079,8 @@ class NativeBrowserCollector:
                 deadline = time.monotonic() + 20.0
                 latest: Dict[str, Any] = {}
                 while time.monotonic() < deadline:
+                    if self._cancel_event.is_set():
+                        return latest
                     snap = page.evaluate(_XHS_SEARCH_SNAPSHOT_SCRIPT)
                     if isinstance(snap, dict):
                         latest = snap
@@ -2915,6 +3111,8 @@ class NativeBrowserCollector:
 
             items_by_id: Dict[str, Dict[str, Any]] = {}
             for _ in range(18):
+                if self._cancel_event.is_set():
+                    break
                 if isinstance(snap, dict):
                     for it in (snap.get("cards") or []):
                         if isinstance(it, dict) and it.get("id"):
@@ -3004,7 +3202,7 @@ class NativeBrowserCollector:
 
             download_items: List[Dict[str, Any]] = []
             total_media = 0
-            if direct_download and chosen:
+            if direct_download and chosen and not self._cancel_event.is_set():
                 download_items, total_media = self._download_xhs_candidates(
                     chosen,
                     output_dir=output_dir,
@@ -3049,8 +3247,7 @@ class NativeBrowserCollector:
                 detach_listener()
             except Exception:
                 pass
-            with self._state_lock:
-                self._busy = False
+            self._end_busy(busy_token)
 
     def collect_xhs_homepage(
         self,
@@ -3074,10 +3271,7 @@ class NativeBrowserCollector:
         limit = max(1, min(50 if direct_download else 150, int(max_works or 10)))
         image_filter = min_images > 0 or max_images < 50
         self._cancel_event.clear()
-        with self._state_lock:
-            self._active_platform = "xiaohongshu"
-            self._busy = True
-            self._verification_required = False
+        busy_token = self._begin_busy("xiaohongshu")
 
         api_cards: Dict[str, Dict[str, Any]] = {}
         dom_ids: Set[str] = set()
@@ -3110,6 +3304,8 @@ class NativeBrowserCollector:
                 deadline = time.monotonic() + 20.0
                 latest: Dict[str, Any] = {}
                 while time.monotonic() < deadline:
+                    if self._cancel_event.is_set():
+                        return latest
                     snap = page.evaluate(_XHS_SEARCH_SNAPSHOT_SCRIPT)
                     if isinstance(snap, dict):
                         latest = snap
@@ -3143,6 +3339,8 @@ class NativeBrowserCollector:
             unchanged = 0
             reached_end = False
             for _ in range(36 if not direct_download else 12):
+                if self._cancel_event.is_set():
+                    break
                 if api_stats.get("access_status"):
                     gate_status = "partial"
                     break
@@ -3261,9 +3459,7 @@ class NativeBrowserCollector:
                 detach_listener()
             except Exception:
                 pass
-            with self._state_lock:
-                self._busy = False
-
+            self._end_busy(busy_token)
 
     def _apply_juguang_filters_in_worker(
         self,
@@ -3430,11 +3626,9 @@ class NativeBrowserCollector:
         target = MAX_SEARCH_CANDIDATES if int(count or 0) == 0 else max(1, min(200, int(count or 20)))
 
         self._cancel_event.clear()
-        with self._state_lock:
-            self._active_platform = "juguang"
-            self._busy = True
-            self._verification_required = False
-            self._keyword_progress = {
+        busy_token = self._begin_busy(
+            "juguang",
+            {
                 "phase": "starting",
                 "status": "running",
                 "keyword": kw,
@@ -3445,7 +3639,8 @@ class NativeBrowserCollector:
                 "downloaded": 0,
                 "message": f"正在打开小红书聚光内容广场（{cat_clean} · {time_clean} · {sort_clean}）：{kw}",
                 "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            }
+            },
+        )
 
         inspire_url = self.PLATFORM_LOGIN_URLS["juguang"]
         api_cards: Dict[str, Dict[str, Any]] = {}
@@ -3510,6 +3705,8 @@ class NativeBrowserCollector:
 
             items_by_id: Dict[str, Dict[str, Any]] = {}
             for _ in range(20):
+                if self._cancel_event.is_set():
+                    break
                 if isinstance(snap, dict):
                     for it in (snap.get("cards") or []):
                         if isinstance(it, dict) and it.get("id"):
@@ -3631,7 +3828,7 @@ class NativeBrowserCollector:
 
             download_items: List[Dict[str, Any]] = []
             total_media = 0
-            if direct_download and chosen:
+            if direct_download and chosen and not self._cancel_event.is_set():
                 download_items, total_media = self._download_xhs_candidates(
                     chosen,
                     output_dir=output_dir,
@@ -3676,8 +3873,7 @@ class NativeBrowserCollector:
                 detach_listener()
             except Exception:
                 pass
-            with self._state_lock:
-                self._busy = False
+            self._end_busy(busy_token)
 
 
 _ENGINE_LOCK = threading.Lock()

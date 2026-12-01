@@ -6,6 +6,7 @@ import ctypes
 import hashlib
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -33,8 +34,9 @@ from universal_downloader.core.platforms import detect_platform
 from universal_downloader import __version__
 from universal_downloader.branding import APP_NAME
 from universal_downloader.core.unified_downloader import UnifiedDownloader
-from universal_downloader.storage import history_path, add_history, prepare_user_data, user_state_dir
-from universal_downloader.web import workbench_store
+from universal_downloader.storage import history_path, add_history, load_settings, prepare_user_data, user_state_dir
+from universal_downloader.defaults import default_output_dir
+from universal_downloader.web import toolbox_store as workbench_store
 from universal_downloader.web.ui_template import TEMPLATE
 
 
@@ -60,11 +62,15 @@ JOBS = {}
 JOBS_LOCK = threading.Lock()
 JOB_CONDITION = threading.Condition(JOBS_LOCK)
 JOB_IDEMPOTENCY = {}
-DEFAULT_OUTPUT_DIR = str(Path.home() / "Downloads")
+DEFAULT_OUTPUT_DIR = str(default_output_dir())
 WEB_HISTORY_FILE = user_state_dir() / "web_history.json"
 WEB_HISTORY_LOCK = threading.Lock()
 COLLECTION_TASKS_FILE = user_state_dir() / "collection_tasks.json"
 COLLECTION_TASKS_LOCK = threading.RLock()
+COLLECTION_BATCHES_FILE = user_state_dir() / "collection_batches.json"
+COLLECTION_BATCHES_LOCK = threading.RLock()
+_COLLECTION_BATCHES_IO_LOCK = threading.Lock()
+COLLECTION_BATCH_CONTROLS = {}
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _APP_CONFIG_PATH = os.environ.get("MATERIAL_HUB_CONFIG", "").strip()
 APP_PATHS = resolve_paths(
@@ -123,6 +129,92 @@ def _load_collection_tasks():
 COLLECTION_TASKS = _load_collection_tasks()
 
 
+def _load_collection_batches():
+    try:
+        value = json.loads(COLLECTION_BATCHES_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    if not isinstance(value, list):
+        return {}
+    batches = {
+        str(item.get("batch_id")): item
+        for item in value[-100:]
+        if isinstance(item, dict) and item.get("batch_id")
+    }
+    for item in batches.values():
+        if item.get("status") == "running":
+            item["status"] = "paused"
+            item["pause_requested"] = False
+            item["active_job_id"] = ""
+            if not item.get("paused_reason"):
+                item["paused_reason"] = "服务重启中断，可调用 resume 继续"
+            for row in item.get("items") or []:
+                if isinstance(row, dict) and row.get("status") == "running":
+                    row["status"] = "pending"
+    return batches
+
+
+COLLECTION_BATCHES = _load_collection_batches()
+
+
+def _save_collection_batches():
+    with COLLECTION_BATCHES_LOCK:
+        snapshot = copy.deepcopy(list(COLLECTION_BATCHES.values())[-100:])
+    with _COLLECTION_BATCHES_IO_LOCK:
+        try:
+            COLLECTION_BATCHES_FILE.parent.mkdir(parents=True, exist_ok=True)
+            temporary = COLLECTION_BATCHES_FILE.with_suffix(".tmp")
+            temporary.write_text(json.dumps(snapshot, ensure_ascii=False, indent=2), encoding="utf-8")
+            temporary.replace(COLLECTION_BATCHES_FILE)
+        except OSError:
+            pass
+
+
+def _get_batch_control(batch_id):
+    with COLLECTION_BATCHES_LOCK:
+        ctrl = COLLECTION_BATCH_CONTROLS.get(batch_id)
+        if ctrl is None:
+            ctrl = {
+                "pause_event": threading.Event(),
+                "cancel_event": threading.Event(),
+                "wake_event": threading.Event(),
+                "run_token": "",
+            }
+            COLLECTION_BATCH_CONTROLS[batch_id] = ctrl
+        return ctrl
+
+
+def _collection_batch_payload(batch):
+    items = copy.deepcopy(batch.get("items") or [])
+    summary = {
+        "total": len(items),
+        "pending": sum(1 for it in items if isinstance(it, dict) and it.get("status") == "pending"),
+        "running": sum(1 for it in items if isinstance(it, dict) and it.get("status") == "running"),
+        "completed": sum(1 for it in items if isinstance(it, dict) and it.get("status") in {"completed", "accepted"}),
+        "failed": sum(1 for it in items if isinstance(it, dict) and it.get("status") in {"error", "partial", "unknown"}),
+        "cancelled": sum(1 for it in items if isinstance(it, dict) and it.get("status") == "cancelled"),
+        "verification_required": sum(
+            1 for it in items if isinstance(it, dict) and it.get("status") in {"verification_required", "login_required"}
+        ),
+        "discovered_count": sum(int(it.get("discovered_count") or 0) for it in items if isinstance(it, dict)),
+        "downloaded_count": sum(int(it.get("downloaded_count") or 0) for it in items if isinstance(it, dict)),
+    }
+    keys = (
+        "batch_id", "status", "current_index", "paused_reason", "pause_requested",
+        "active_job_id", "created_at", "updated_at", "finished_at",
+        "platform", "count", "media_type", "allow_video", "no_filter",
+        "min_images", "max_images", "direct_download", "auto_ingest_material",
+        "skip_downloaded_history", "web_sort", "web_publish_time", "juguang_category",
+        "sleep_min", "sleep_max", "output_dir", "mode", "image_format",
+        "title_template", "set_file_time_to_publish",
+    )
+    payload = {key: copy.deepcopy(batch[key]) for key in keys if key in batch}
+    payload["total"] = len(items)
+    payload["items"] = items
+    payload["summary"] = summary
+    return payload
+
+
 def _save_collection_tasks():
     with COLLECTION_TASKS_LOCK:
         snapshot = copy.deepcopy(list(COLLECTION_TASKS.values())[-100:])
@@ -158,9 +250,9 @@ def _collector_capability_snapshot():
 def _collection_task_payload(task):
     allowed = {
         "job_id", "kind", "label", "status", "stage", "created_at", "updated_at",
-        "message", "discovered_count", "download_job_id", "completion_confirmed",
-        "outcome", "native_job_id", "keyword", "target_count", "count", "ingest",
-        "skipped_duplicate_count",
+        "message", "discovered_count", "downloaded_count", "download_job_id",
+        "completion_confirmed", "outcome", "native_job_id", "keyword",
+        "target_count", "count", "ingest", "skipped_duplicate_count", "platform",
     }
     value = {key: copy.deepcopy(task[key]) for key in allowed if key in task}
     if value.get("kind") == "keyword" and value.get("status") in {"queued", "discovering"}:
@@ -185,6 +277,7 @@ def _collection_task_payload(task):
             value["download_job"] = _job_summary(download_job)
             if download_job.get("status") == "completed":
                 value["status"] = "completed"
+                value["downloaded_count"] = int(download_job.get("success", 0) or 0)
                 value["message"] = (
                     f"已读取 {value.get('discovered_count', 0)} 条作品链接；"
                     f"下载完成，成功 {download_job.get('success', 0)} 条，"
@@ -247,7 +340,7 @@ def _queue_collection_links(task, links):
         pass
 
     mode = task.get("mode", "auto")
-    image_format = task.get("image_format", "keep")
+    image_format = task.get("image_format") or load_settings().get("image_format", "jpg")
     output_dir = task.get("output_dir") or DEFAULT_OUTPUT_DIR
     job_id = uuid.uuid4().hex
     now = time.time()
@@ -282,6 +375,10 @@ def _queue_collection_links(task, links):
 
 
 def _run_collection_discovery(job_id):
+    with COLLECTION_TASKS_LOCK:
+        pre_task = copy.deepcopy(COLLECTION_TASKS.get(job_id))
+        if isinstance(pre_task, dict) and pre_task.get("status") in {"cancelled", "recovered"}:
+            return
     _update_collection_task(job_id, status="discovering", stage="browser",
                             message="正在通过内置 Edge 核心读取搜索列表/主页；遇到登录或验证会置顶弹窗提醒")
     try:
@@ -293,6 +390,8 @@ def _run_collection_discovery(job_id):
                 job_id, status="error", stage="worker",
                 message="采集任务记录已不存在；请重新提交任务",
             )
+            return
+        if pre_task.get("status") in {"cancelled", "recovered"}:
             return
 
         result = None
@@ -431,6 +530,8 @@ def _run_collection_discovery(job_id):
         task = None
         with COLLECTION_TASKS_LOCK:
             task = copy.deepcopy(COLLECTION_TASKS.get(job_id))
+        if task and task.get("status") in {"cancelled", "recovered"}:
+            return
 
         is_direct = bool(task and task.get("direct_download"))
         download_info = result.get("download") if isinstance(result.get("download"), dict) else {}
@@ -559,6 +660,7 @@ def _run_collection_discovery(job_id):
                 status="completed",
                 stage="completed",
                 discovered_count=len(candidates) or len(links),
+                downloaded_count=success_downloads,
                 skipped_duplicate_count=skipped_dup,
                 message=final_msg,
                 ingest=ingest_summary,
@@ -606,6 +708,7 @@ def _run_collection_discovery(job_id):
                 status="completed",
                 stage="completed",
                 discovered_count=len(candidates),
+                downloaded_count=0,
                 skipped_duplicate_count=skipped_dup,
                 message=msg_list,
                 completion_confirmed=True,
@@ -636,6 +739,7 @@ def _run_collection_discovery(job_id):
             status=status,
             stage=result.get("stage", "collection"),
             discovered_count=len(candidates) or len(links),
+            downloaded_count=success_downloads,
             skipped_duplicate_count=skipped_dup,
             outcome=result.get("outcome", ""),
             completion_confirmed=bool(result.get("completion_confirmed")),
@@ -740,6 +844,426 @@ def _resume_native_paused_job(paused_req):
 
 
 workbench_store.set_native_resume_callback(_resume_native_paused_job)
+
+
+def _stop_collection_engine():
+    try:
+        from universal_downloader.web import native_collector
+        eng = native_collector.get_engine()
+        stop_fn = getattr(eng, "stop_collection", None)
+        if callable(stop_fn):
+            return stop_fn()
+    except Exception as exc:
+        return {"status": "error", "error": str(exc)}
+    return {"status": "ok"}
+
+
+def _cancel_collection_job(job_id, reason="任务已取消"):
+    with COLLECTION_TASKS_LOCK:
+        task = COLLECTION_TASKS.get(job_id)
+        if task is None:
+            return None, False
+        was_active = task.get("status") in {"queued", "discovering", "download_queued", "running"}
+        if was_active:
+            task["status"] = "cancelled"
+            task["stage"] = "cancelled"
+            task["message"] = reason
+            task["updated_at"] = time.time()
+        dl_id = task.get("download_job_id")
+        payload = _collection_task_payload(task)
+    if was_active:
+        _save_collection_tasks()
+        if dl_id:
+            with JOBS_LOCK:
+                dl_job = JOBS.get(dl_id)
+                if dl_job and dl_job.get("status") == "queued":
+                    dl_job["status"] = "cancelled"
+                    dl_job["error"] = reason
+                    dl_job["finished_at"] = time.time()
+        engine_stop = _stop_collection_engine()
+    else:
+        engine_stop = {"status": "skipped", "message": "任务已处于终态"}
+    return {**payload, "cancelled": payload.get("status") == "cancelled", "engine_stop": engine_stop}, True
+
+
+def _collection_jobs_snapshot(limit=50):
+    with COLLECTION_TASKS_LOCK:
+        raw_tasks = [copy.deepcopy(t) for t in COLLECTION_TASKS.values()]
+    payloads = [_collection_task_payload(t) for t in raw_tasks]
+    payloads.sort(
+        key=lambda item: (float(item.get("updated_at") or item.get("created_at") or 0), float(item.get("created_at") or 0)),
+        reverse=True,
+    )
+    summary = {
+        "total": len(payloads),
+        "active": sum(1 for it in payloads if it.get("status") in {"queued", "discovering", "download_queued", "running"}),
+        "queued": sum(1 for it in payloads if it.get("status") == "queued"),
+        "discovering": sum(1 for it in payloads if it.get("status") == "discovering"),
+        "download_queued": sum(1 for it in payloads if it.get("status") == "download_queued"),
+        "completed": sum(1 for it in payloads if it.get("status") in {"completed", "accepted"}),
+        "verification_required": sum(1 for it in payloads if it.get("status") == "verification_required"),
+        "login_required": sum(1 for it in payloads if it.get("status") == "login_required"),
+        "cancelled": sum(1 for it in payloads if it.get("status") == "cancelled"),
+        "recovered": sum(1 for it in payloads if it.get("status") == "recovered"),
+        "error": sum(1 for it in payloads if it.get("status") in {"error", "partial"}),
+        "unknown": sum(1 for it in payloads if it.get("status") == "unknown"),
+    }
+    return {"jobs": payloads[:limit], "total": len(payloads), "summary": summary}
+
+
+def _collection_batches_snapshot(limit=50):
+    with COLLECTION_BATCHES_LOCK:
+        raw_batches = [copy.deepcopy(b) for b in COLLECTION_BATCHES.values()]
+    payloads = [_collection_batch_payload(b) for b in raw_batches]
+    payloads.sort(
+        key=lambda item: (float(item.get("updated_at") or item.get("created_at") or 0), float(item.get("created_at") or 0)),
+        reverse=True,
+    )
+    summary = {
+        "total": len(payloads),
+        "running": sum(1 for it in payloads if it.get("status") == "running"),
+        "paused": sum(1 for it in payloads if it.get("status") == "paused"),
+        "paused_verification": sum(1 for it in payloads if it.get("status") == "paused_verification"),
+        "completed": sum(1 for it in payloads if it.get("status") == "completed"),
+        "cancelled": sum(1 for it in payloads if it.get("status") == "cancelled"),
+        "error": sum(1 for it in payloads if it.get("status") == "error"),
+    }
+    return {"batches": payloads[:limit], "total": len(payloads), "summary": summary}
+
+
+def _recover_collections(force_close=True):
+    now = time.time()
+    recovered_jobs = []
+    with COLLECTION_TASKS_LOCK:
+        for job_id, task in COLLECTION_TASKS.items():
+            if task.get("status") in {"discovering", "queued", "download_queued", "running"}:
+                task["status"] = "recovered"
+                task["stage"] = "recovered"
+                task["message"] = "已通过一键自愈释放僵死采集任务"
+                task["updated_at"] = now
+                recovered_jobs.append(job_id)
+    if recovered_jobs:
+        _save_collection_tasks()
+
+    paused_batches = []
+    with COLLECTION_BATCHES_LOCK:
+        for batch_id, batch in COLLECTION_BATCHES.items():
+            if batch.get("status") == "running":
+                ctrl = _get_batch_control(batch_id)
+                ctrl["pause_event"].set()
+                ctrl["wake_event"].set()
+                batch["status"] = "paused"
+                batch["pause_requested"] = False
+                batch["paused_reason"] = "触发一键自愈恢复，队列已暂停，可调用 resume 继续"
+                active_jid = batch.get("active_job_id")
+                batch["active_job_id"] = ""
+                batch["updated_at"] = now
+                idx = int(batch.get("current_index") or 0)
+                items = batch.get("items") or []
+                if 0 <= idx < len(items) and isinstance(items[idx], dict):
+                    if items[idx].get("status") == "running" or (active_jid and active_jid in recovered_jobs):
+                        items[idx]["status"] = "pending"
+                        items[idx]["message"] = "自愈重置待继续"
+                        items[idx]["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                paused_batches.append(batch_id)
+    if paused_batches:
+        _save_collection_batches()
+
+    engine_recovery = {}
+    try:
+        from universal_downloader.web import native_collector
+        eng = native_collector.get_engine()
+        recover_fn = getattr(eng, "recover_engine", None)
+        if callable(recover_fn):
+            engine_recovery = recover_fn(force_close=bool(force_close))
+        else:
+            stop_fn = getattr(eng, "stop_collection", None)
+            if callable(stop_fn):
+                stop_fn()
+            lock = getattr(eng, "_state_lock", None)
+            if lock:
+                with lock:
+                    if hasattr(eng, "_busy"):
+                        eng._busy = False
+                    if hasattr(eng, "_verification_required"):
+                        eng._verification_required = False
+                    if hasattr(eng, "_paused_job"):
+                        eng._paused_job = None
+            else:
+                if hasattr(eng, "_busy"):
+                    eng._busy = False
+                if hasattr(eng, "_verification_required"):
+                    eng._verification_required = False
+                if hasattr(eng, "_paused_job"):
+                    eng._paused_job = None
+            engine_recovery = {"status": "ok", "fallback": True}
+    except Exception as exc:
+        engine_recovery = {"status": "error", "error": str(exc)}
+
+    try:
+        capabilities = _collector_capability_snapshot()
+    except Exception:
+        capabilities = {}
+    return {
+        "status": "ok",
+        "recovered_jobs": recovered_jobs,
+        "recovered_count": len(recovered_jobs),
+        "paused_batches": paused_batches,
+        "engine_recovery": engine_recovery,
+        "capabilities": capabilities,
+        "message": f"已完成自愈：释放 {len(recovered_jobs)} 个僵死任务",
+    }
+
+
+def _pause_batch_at(batch_id, run_token, idx, reason="用户请求暂停"):
+    with COLLECTION_BATCHES_LOCK:
+        ctrl = _get_batch_control(batch_id)
+        batch = COLLECTION_BATCHES.get(batch_id)
+        if not batch or ctrl.get("run_token") != run_token or batch.get("status") == "cancelled":
+            return
+        batch["status"] = "paused"
+        batch["current_index"] = idx
+        batch["paused_reason"] = reason
+        batch["pause_requested"] = False
+        batch["active_job_id"] = ""
+        batch["updated_at"] = time.time()
+    _save_collection_batches()
+
+
+def _run_collection_batch(batch_id, run_token):
+    ctrl = _get_batch_control(batch_id)
+    pause_event = ctrl["pause_event"]
+    cancel_event = ctrl["cancel_event"]
+    wake_event = ctrl["wake_event"]
+
+    try:
+        while True:
+            with COLLECTION_BATCHES_LOCK:
+                batch = COLLECTION_BATCHES.get(batch_id)
+                if not batch or ctrl.get("run_token") != run_token or batch.get("status") != "running":
+                    return
+                idx = int(batch.get("current_index") or 0)
+                items = batch.get("items") or []
+                if idx >= len(items):
+                    batch["status"] = "completed"
+                    batch["finished_at"] = time.time()
+                    batch["updated_at"] = time.time()
+                    batch["pause_requested"] = False
+                    batch["active_job_id"] = ""
+                    _save_collection_batches()
+                    return
+                item_kw = str(items[idx].get("keyword") or "")
+                plat = str(batch.get("platform") or "douyin")
+                sleep_min = float(batch.get("sleep_min", 6.0))
+                sleep_max = float(batch.get("sleep_max", 12.0))
+                req = {
+                    "platform": plat,
+                    "keyword": item_kw,
+                    "count": int(batch.get("count", 20)),
+                    "min_images": int(batch.get("min_images", 3)),
+                    "max_images": int(batch.get("max_images", 20)),
+                    "allow_video": bool(batch.get("allow_video", False)),
+                    "media_type": str(batch.get("media_type") or "image"),
+                    "no_filter": bool(batch.get("no_filter", False)),
+                    "direct_download": bool(batch.get("direct_download", True)),
+                    "juguang_category": str(batch.get("juguang_category") or "客资收集"),
+                    "web_sort": str(batch.get("web_sort") or "综合排序"),
+                    "web_publish_time": str(batch.get("web_publish_time") or "不限"),
+                    "auto_ingest_material": bool(batch.get("auto_ingest_material", True)),
+                    "skip_downloaded_history": bool(batch.get("skip_downloaded_history", True)),
+                    "set_file_time_to_publish": bool(batch.get("set_file_time_to_publish", True)),
+                    "output_dir": str(batch.get("output_dir") or DEFAULT_OUTPUT_DIR),
+                    "mode": str(batch.get("mode") or "auto"),
+                    "image_format": str(batch.get("image_format") or "jpg"),
+                    "title_template": str(batch.get("title_template") or workbench_store.DEFAULT_TITLE_TEMPLATE),
+                }
+
+            # Wait for any active single-word task or busy engine before starting this keyword
+            while True:
+                if cancel_event.is_set() or ctrl.get("run_token") != run_token:
+                    return
+                if pause_event.is_set():
+                    _pause_batch_at(batch_id, run_token, idx)
+                    return
+                with COLLECTION_TASKS_LOCK:
+                    other_active = any(
+                        t.get("status") in {"queued", "discovering"}
+                        for t in COLLECTION_TASKS.values()
+                    )
+                eng_busy = False
+                if not other_active:
+                    try:
+                        eng_busy = bool(_collector_capability_snapshot().get("busy"))
+                    except Exception:
+                        eng_busy = False
+                if not other_active and not eng_busy:
+                    break
+                wake_event.wait(0.15)
+
+            if cancel_event.is_set() or ctrl.get("run_token") != run_token:
+                return
+            if pause_event.is_set():
+                _pause_batch_at(batch_id, run_token, idx)
+                return
+
+            plat_cn = {"xiaohongshu": "小红书", "juguang": "小红书聚光"}.get(plat, "抖音")
+            label = f"{plat_cn}关键词：{item_kw}"
+            task, err, code = _create_collection_task("keyword", label, req, "")
+            if err:
+                if code == 409:
+                    wake_event.wait(0.15)
+                    continue
+                with COLLECTION_BATCHES_LOCK:
+                    batch = COLLECTION_BATCHES.get(batch_id)
+                    if not batch or ctrl.get("run_token") != run_token or batch.get("status") != "running":
+                        return
+                    row = batch["items"][idx]
+                    row["status"] = "error"
+                    row["message"] = err
+                    row["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                    batch["current_index"] = idx + 1
+                    batch["updated_at"] = time.time()
+                    if idx + 1 >= len(batch["items"]):
+                        batch["status"] = "completed"
+                        batch["finished_at"] = time.time()
+                        batch["pause_requested"] = False
+                        _save_collection_batches()
+                        return
+                _save_collection_batches()
+                continue
+
+            job_id = str(task.get("job_id") or "")
+            with COLLECTION_BATCHES_LOCK:
+                batch = COLLECTION_BATCHES.get(batch_id)
+                if not batch or ctrl.get("run_token") != run_token or batch.get("status") != "running":
+                    return
+                row = batch["items"][idx]
+                row["status"] = "running"
+                row["job_id"] = job_id
+                row["message"] = "正在采集"
+                row["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                batch["active_job_id"] = job_id
+                batch["updated_at"] = time.time()
+            _save_collection_batches()
+
+            # Wait for this keyword's collection task to reach terminal state
+            task_payload = None
+            while True:
+                if cancel_event.is_set() or ctrl.get("run_token") != run_token:
+                    return
+                with COLLECTION_TASKS_LOCK:
+                    raw_task = copy.deepcopy(COLLECTION_TASKS.get(job_id))
+                if raw_task is None:
+                    task_payload = {"status": "error", "message": "采集任务记录已丢失"}
+                    break
+                task_payload = _collection_task_payload(raw_task)
+                st = str(task_payload.get("status") or "")
+                if st not in {"queued", "discovering", "download_queued", "running"}:
+                    break
+                cancel_event.wait(0.1)
+
+            if cancel_event.is_set() or ctrl.get("run_token") != run_token:
+                return
+
+            st = str(task_payload.get("status") or "error")
+            discovered_count = int(task_payload.get("discovered_count") or 0)
+            downloaded_count = int(task_payload.get("downloaded_count") or 0)
+            ingest_obj = task_payload.get("ingest")
+            if isinstance(ingest_obj, dict):
+                ingest_summary = str(ingest_obj.get("summary") or "")
+            else:
+                ingest_summary = str(ingest_obj or "")
+            msg = str(task_payload.get("message") or "")
+            now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+
+            if st in {"verification_required", "login_required"}:
+                with COLLECTION_BATCHES_LOCK:
+                    batch = COLLECTION_BATCHES.get(batch_id)
+                    if not batch or ctrl.get("run_token") != run_token or batch.get("status") == "cancelled":
+                        return
+                    row = batch["items"][idx]
+                    row["status"] = st
+                    row["job_id"] = job_id
+                    row["discovered_count"] = discovered_count
+                    row["downloaded_count"] = downloaded_count
+                    row["ingest_summary"] = ingest_summary
+                    row["message"] = msg
+                    row["updated_at"] = now_str
+                    batch["status"] = "paused_verification"
+                    batch["paused_reason"] = msg or ("需要人工验证" if st == "verification_required" else "需要登录")
+                    batch["current_index"] = idx
+                    batch["pause_requested"] = False
+                    batch["active_job_id"] = ""
+                    batch["updated_at"] = time.time()
+                _save_collection_batches()
+                return
+
+            with COLLECTION_BATCHES_LOCK:
+                batch = COLLECTION_BATCHES.get(batch_id)
+                if not batch or ctrl.get("run_token") != run_token or batch.get("status") == "cancelled":
+                    return
+                row = batch["items"][idx]
+                row["status"] = st
+                row["job_id"] = job_id
+                row["discovered_count"] = discovered_count
+                row["downloaded_count"] = downloaded_count
+                row["ingest_summary"] = ingest_summary
+                row["message"] = msg
+                row["updated_at"] = now_str
+                batch["current_index"] = idx + 1
+                batch["active_job_id"] = ""
+                batch["updated_at"] = time.time()
+                is_last = (idx + 1 >= len(batch["items"]))
+                if is_last:
+                    batch["status"] = "completed"
+                    batch["finished_at"] = time.time()
+                    batch["pause_requested"] = False
+                    _save_collection_batches()
+                    return
+            _save_collection_batches()
+
+            if pause_event.is_set():
+                _pause_batch_at(batch_id, run_token, idx + 1)
+                return
+
+            delay = random.uniform(sleep_min, sleep_max) if sleep_max > 0 else 0.0
+            if delay > 0:
+                deadline = time.monotonic() + delay
+                while True:
+                    if cancel_event.is_set() or ctrl.get("run_token") != run_token:
+                        return
+                    if pause_event.is_set():
+                        _pause_batch_at(batch_id, run_token, idx + 1)
+                        return
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    wake_event.wait(min(0.2, remaining))
+    except Exception as exc:
+        with COLLECTION_BATCHES_LOCK:
+            batch = COLLECTION_BATCHES.get(batch_id)
+            if batch and ctrl.get("run_token") == run_token and batch.get("status") == "running":
+                batch["status"] = "error"
+                batch["paused_reason"] = f"批量队列异常：{type(exc).__name__}: {exc}"
+                batch["active_job_id"] = ""
+                batch["updated_at"] = time.time()
+        _save_collection_batches()
+
+
+def _start_collection_batch_worker(batch_id):
+    run_token = uuid.uuid4().hex
+    with COLLECTION_BATCHES_LOCK:
+        ctrl = _get_batch_control(batch_id)
+        ctrl["pause_event"].clear()
+        ctrl["cancel_event"].clear()
+        ctrl["wake_event"].clear()
+        ctrl["run_token"] = run_token
+    threading.Thread(
+        target=_run_collection_batch,
+        args=(batch_id, run_token),
+        daemon=True,
+        name=f"collection-batch-{batch_id[:8]}",
+    ).start()
 
 
 
@@ -1196,6 +1720,35 @@ def _dashboard_payload(limit=50, history_offset=0):
     }
 
 
+ENGINE_ACTIONS = [
+    "open_folder",
+    "pick_folder",
+    "open_file",
+    "test_notification",
+    "start_engine",
+    "switch_platform",
+    "open_platform_login",
+    "bring_verify_browser",
+    "focus_engine",
+    "focus_browser",
+    "hide_browser",
+    "stop_keyword",
+    "recover_engine",
+    "reset_browser",
+    "rule_health",
+    "ingest_artworks",
+    "list_profiles",
+    "create_profile",
+    "switch_profile",
+    "delete_profile",
+    "browser_status",
+    "resume_keyword",
+    "extract_single",
+    "apply_filter",
+    "download_native_artworks",
+]
+
+
 def _openapi_document():
     return {
         "openapi": "3.1.0",
@@ -1209,7 +1762,7 @@ def _openapi_document():
             "/api/v1/capabilities": {
                 "get": {
                     "summary": "读取下载器能力和默认设置",
-                    "responses": {"200": {"description": "支持的平台、格式和接口信息", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Capabilities"}}}}},
+                    "responses": {"200": {"description": "支持的平台、格式、引擎动作和接口信息", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Capabilities"}}}}},
                 }
             },
             "/api/v1/health": {
@@ -1218,9 +1771,15 @@ def _openapi_document():
                     "responses": {"200": {"description": "服务健康状态", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Health"}}}}},
                 }
             },
+            "/api/v1/server/shutdown": {
+                "post": {
+                    "summary": "安全停止本地 Web 服务（若存在活跃任务返回 409）",
+                    "responses": {"200": {"description": "正在停止服务"}, "409": {"description": "存在运行中任务"}},
+                }
+            },
             "/api/v1/collections/capabilities": {
                 "get": {
-                    "summary": "读取主页和关键词采集能力及原生在线状态",
+                    "summary": "读取主页和关键词采集能力及原生在线状态（含 worker_alive/queue_depth/stalled/desktop_name/interactive_desktop）",
                     "responses": {"200": {"description": "当前内置采集能力和心跳状态"}},
                 }
             },
@@ -1234,10 +1793,60 @@ def _openapi_document():
             },
             "/api/v1/collections/keyword": {
                 "post": {
-                    "summary": "发现抖音关键词公开图文并加入统一下载队列",
+                    "summary": "发现抖音/小红书/聚光关键词公开图文并加入统一下载队列",
                     "parameters": [{"name": "Idempotency-Key", "in": "header", "required": False, "schema": {"type": "string", "maxLength": 128}}],
-                    "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "required": ["keyword"], "properties": {"keyword": {"type": "string", "maxLength": 100}, "count": {"type": "integer", "minimum": 1, "maximum": 30, "default": 20}, "min_images": {"type": "integer", "minimum": 0, "maximum": 50, "default": 4}, "max_images": {"type": "integer", "minimum": 0, "maximum": 50, "default": 20}, "output_dir": {"type": "string"}, "mode": {"type": "string", "enum": ["auto", "fast", "normal", "cautious", "slow", "very-slow"]}, "image_format": {"type": "string", "enum": ["keep", "jpg", "png"]}}}}}},
+                    "requestBody": {"required": True, "content": {"application/json": {"schema": {"type": "object", "required": ["keyword"], "properties": {"keyword": {"type": "string", "maxLength": 100}, "platform": {"type": "string", "enum": ["douyin", "xiaohongshu", "juguang"], "default": "douyin"}, "count": {"type": "integer", "minimum": 0, "maximum": 500, "default": 20}, "media_type": {"type": "string", "enum": ["image", "video", "all"], "default": "image"}, "allow_video": {"type": "boolean", "default": False}, "min_images": {"type": "integer", "minimum": 0, "maximum": 50, "default": 4}, "max_images": {"type": "integer", "minimum": 0, "maximum": 50, "default": 20}, "direct_download": {"type": "boolean", "default": True}, "auto_ingest_material": {"type": "boolean"}, "skip_downloaded_history": {"type": "boolean", "default": True}, "web_sort": {"type": "string"}, "web_publish_time": {"type": "string"}, "juguang_category": {"type": "string"}, "output_dir": {"type": "string"}, "mode": {"type": "string", "enum": ["auto", "fast", "normal", "cautious", "slow", "very-slow"]}, "image_format": {"type": "string", "enum": ["keep", "jpg", "png"]}, "title_template": {"type": "string"}}}}}},
                     "responses": {"202": {"description": "关键词发现任务已排队；随后下载任务进入统一任务列表"}, "200": {"description": "幂等请求返回原任务"}, "400": {"description": "关键词、筛选或保存设置无效"}, "409": {"description": "原生验证中、平台不符或另一个发现任务正在运行"}, "503": {"description": "内置采集内核不可用或服务未启动"}},
+                }
+            },
+            "/api/v1/collections/batch": {
+                "get": {
+                    "summary": "列出最近服务端非阻塞批量关键词采集队列（按更新时间倒序）",
+                    "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}],
+                    "responses": {"200": {"description": "批量队列列表与状态汇总", "content": {"application/json": {"schema": {"type": "object", "properties": {"batches": {"type": "array", "items": {"$ref": "#/components/schemas/BatchCollectionStatus"}}, "total": {"type": "integer"}, "summary": {"type": "object"}}}}}}},
+                },
+                "post": {
+                    "summary": "创建服务端非阻塞批量关键词采集队列，立即返回 HTTP 202，永不报 409",
+                    "requestBody": {"required": True, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BatchCollectionRequest"}}}},
+                    "responses": {
+                        "202": {"description": "批量队列已创建并在后台守护线程按序执行", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BatchCollectionStatus"}}}},
+                        "400": {"description": "批量关键词或参数无效", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ApiError"}}}},
+                    },
+                },
+            },
+            "/api/v1/collections/batch/{batch_id}": {
+                "get": {
+                    "summary": "查询单个批量关键词队列的详细进度、逐词状态与统计",
+                    "parameters": [{"name": "batch_id", "in": "path", "required": True, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "批量队列详情", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/BatchCollectionStatus"}}}}, "404": {"description": "批量队列不存在"}},
+                }
+            },
+            "/api/v1/collections/batch/{batch_id}/pause": {
+                "post": {
+                    "summary": "请求暂停批量关键词队列（当前词完成后暂停为 paused）",
+                    "parameters": [{"name": "batch_id", "in": "path", "required": True, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "已置位暂停请求或已暂停"}, "404": {"description": "批量队列不存在"}, "409": {"description": "批量队列已结束"}},
+                }
+            },
+            "/api/v1/collections/batch/{batch_id}/resume": {
+                "post": {
+                    "summary": "恢复 paused 或 paused_verification 批量队列（自动清除引擎验证标志并从 current_index 继续）",
+                    "parameters": [{"name": "batch_id", "in": "path", "required": True, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "已恢复后台执行"}, "404": {"description": "批量队列不存在"}, "409": {"description": "批量队列已结束，无法恢复"}},
+                }
+            },
+            "/api/v1/collections/batch/{batch_id}/cancel": {
+                "post": {
+                    "summary": "取消批量关键词队列并向活跃任务和引擎发送停止信号",
+                    "parameters": [{"name": "batch_id", "in": "path", "required": True, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "已取消批量队列"}, "404": {"description": "批量队列不存在"}},
+                }
+            },
+            "/api/v1/collections/jobs": {
+                "get": {
+                    "summary": "按更新时间/创建时间倒序列出最近采集任务及状态统计",
+                    "parameters": [{"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}}],
+                    "responses": {"200": {"description": "采集任务列表与 summary 计数"}},
                 }
             },
             "/api/v1/collections/jobs/{job_id}": {
@@ -1245,6 +1854,20 @@ def _openapi_document():
                     "summary": "读取主页或关键词发现任务，并回读对应统一下载进度",
                     "parameters": [{"name": "job_id", "in": "path", "required": True, "schema": {"type": "string"}}],
                     "responses": {"200": {"description": "发现阶段状态和关联下载任务摘要"}, "404": {"description": "采集任务不存在"}},
+                }
+            },
+            "/api/v1/collections/jobs/{job_id}/cancel": {
+                "post": {
+                    "summary": "取消指定采集任务并向内置采集引擎发送停止信号",
+                    "parameters": [{"name": "job_id", "in": "path", "required": True, "schema": {"type": "string"}}],
+                    "responses": {"200": {"description": "已取消任务并通知引擎停止"}, "404": {"description": "采集任务不存在"}},
+                }
+            },
+            "/api/v1/collections/recover": {
+                "post": {
+                    "summary": "一键自愈恢复：清理僵死采集任务、调用 eng.recover_engine(force_close=True) 释放忙锁并返回最新能力",
+                    "requestBody": {"required": False, "content": {"application/json": {"schema": {"type": "object", "properties": {"force_close": {"type": "boolean", "default": True}}}}}},
+                    "responses": {"200": {"description": "自愈完成，返回释放任务列表、引擎恢复状态与最新 capabilities"}},
                 }
             },
             "/api/v1/jobs": {
@@ -1318,11 +1941,72 @@ def _openapi_document():
                 "get": {"summary": "读取 AI CLI/MCP 与后台采集任务实时流水", "responses": {"200": {"description": "任务列表"}}},
             },
             "/api/v1/workbench/engine": {
-                "post": {"summary": "调度原生登录窗口、平台切换、引擎启动与目录打开", "responses": {"200": {"description": "执行结果"}}},
+                "post": {
+                    "summary": "调度原生登录窗口、平台切换、引擎自愈、规则自检、入库与目录打开",
+                    "requestBody": {
+                        "required": True,
+                        "content": {
+                            "application/json": {
+                                "schema": {
+                                    "type": "object",
+                                    "required": ["action"],
+                                    "properties": {
+                                        "action": {"type": "string", "enum": list(ENGINE_ACTIONS)},
+                                        "params": {"type": "object", "additionalProperties": True},
+                                    },
+                                }
+                            }
+                        },
+                    },
+                    "responses": {"200": {"description": "执行结果"}, "400": {"description": "不支持的动作或参数错误"}, "503": {"description": "引擎执行异常"}},
+                },
             },
         },
         "components": {
             "schemas": {
+                "BatchCollectionRequest": {
+                    "type": "object",
+                    "required": ["keywords"],
+                    "properties": {
+                        "keywords": {"type": "array", "items": {"type": "string", "maxLength": 100}, "minItems": 1, "maxItems": 200},
+                        "platform": {"type": "string", "enum": ["douyin", "xiaohongshu", "juguang"], "default": "douyin"},
+                        "count": {"type": "integer", "minimum": 0, "maximum": 500, "default": 20},
+                        "media_type": {"type": "string", "enum": ["image", "video", "all"], "default": "image"},
+                        "allow_video": {"type": "boolean", "default": False},
+                        "no_filter": {"type": "boolean", "default": False},
+                        "min_images": {"type": "integer", "minimum": 0, "maximum": 50, "default": 3},
+                        "max_images": {"type": "integer", "minimum": 0, "maximum": 50, "default": 20},
+                        "direct_download": {"type": "boolean", "default": True},
+                        "auto_ingest_material": {"type": "boolean", "default": True},
+                        "skip_downloaded_history": {"type": "boolean", "default": True},
+                        "web_sort": {"type": "string"},
+                        "web_publish_time": {"type": "string"},
+                        "juguang_category": {"type": "string"},
+                        "sleep_min": {"type": "number", "minimum": 0, "maximum": 3600, "default": 6.0},
+                        "sleep_max": {"type": "number", "minimum": 0, "maximum": 3600, "default": 12.0},
+                        "output_dir": {"type": "string"},
+                        "mode": {"type": "string", "enum": ["auto", "fast", "normal", "cautious", "slow", "very-slow"], "default": "auto"},
+                        "image_format": {"type": "string", "enum": ["keep", "jpg", "png"], "default": "jpg"},
+                        "title_template": {"type": "string"},
+                        "set_file_time_to_publish": {"type": "boolean", "default": True},
+                    },
+                },
+                "BatchCollectionStatus": {
+                    "type": "object",
+                    "required": ["batch_id", "status", "current_index", "items"],
+                    "properties": {
+                        "batch_id": {"type": "string"},
+                        "status": {"type": "string", "enum": ["running", "paused", "paused_verification", "completed", "cancelled", "error"]},
+                        "current_index": {"type": "integer", "minimum": 0},
+                        "total": {"type": "integer", "minimum": 0},
+                        "paused_reason": {"type": "string"},
+                        "pause_requested": {"type": "boolean"},
+                        "created_at": {"type": "number"},
+                        "updated_at": {"type": "number"},
+                        "items": {"type": "array", "items": {"type": "object", "additionalProperties": True}},
+                        "summary": {"type": "object", "additionalProperties": True},
+                    },
+                },
                 "CreateJobRequest": {
                     "type": "object",
                     "properties": {
@@ -1371,13 +2055,16 @@ def _openapi_document():
                 },
                 "Capabilities": {
                     "type": "object", "required": ["api_version", "transport", "endpoints"],
-                    "properties": {"name": {"type": "string"}, "version": {"type": "string"}, "api_version": {"type": "string"}, "transport": {"type": "string"}, "auth": {"type": "string"}, "platforms": {"type": "array", "items": {"type": "string"}}, "image_formats": {"type": "array", "items": {"type": "string"}}, "default_image_format": {"type": "string"}, "default_mode": {"type": "string"}, "endpoints": {"type": "object", "additionalProperties": {"type": "string"}}},
+                    "properties": {"name": {"type": "string"}, "version": {"type": "string"}, "api_version": {"type": "string"}, "transport": {"type": "string"}, "auth": {"type": "string"}, "platforms": {"type": "array", "items": {"type": "string"}}, "image_formats": {"type": "array", "items": {"type": "string"}}, "default_image_format": {"type": "string"}, "default_mode": {"type": "string"}, "engine_actions": {"type": "array", "items": {"type": "string"}}, "endpoints": {"type": "object", "additionalProperties": {"type": "string"}}},
                 },
                 "Health": {"type": "object", "required": ["status", "name", "version"], "properties": {"status": {"type": "string"}, "name": {"type": "string"}, "version": {"type": "string"}}},
                 "ApiError": {"type": "object", "required": ["error"], "properties": {"error": {"type": "string"}, "supported_modes": {"type": "array", "items": {"type": "string"}}}},
             }
         },
     }
+
+
+OPENAPI_SPEC = _openapi_document()
 
 
 def _save_web_history():
@@ -1581,10 +2268,11 @@ class Handler(BaseHTTPRequestHandler):
                     "api_version": "v1",
                     "transport": "local-http",
                     "auth": "local-only; service binds to loopback",
-                    "platforms": ["xiaohongshu", "douyin", "public-media"],
+                    "platforms": ["xiaohongshu", "douyin", "juguang", "public-media"],
                     "image_formats": ["keep", "jpg", "png"],
                     "default_image_format": "keep",
                     "default_mode": "auto",
+                    "engine_actions": list(ENGINE_ACTIONS),
                     "endpoints": {
                         "submit": "POST /api/v1/jobs",
                         "job": "GET /api/v1/jobs/<job_id>",
@@ -1593,13 +2281,23 @@ class Handler(BaseHTTPRequestHandler):
                         "collection_capabilities": "GET /api/v1/collections/capabilities",
                         "homepage_collection": "POST /api/v1/collections/homepage",
                         "keyword_collection": "POST /api/v1/collections/keyword",
+                        "collection_batch_create": "POST /api/v1/collections/batch",
+                        "collection_batch_list": "GET /api/v1/collections/batch",
+                        "collection_batch_status": "GET /api/v1/collections/batch/<batch_id>",
+                        "collection_batch_pause": "POST /api/v1/collections/batch/<batch_id>/pause",
+                        "collection_batch_resume": "POST /api/v1/collections/batch/<batch_id>/resume",
+                        "collection_batch_cancel": "POST /api/v1/collections/batch/<batch_id>/cancel",
+                        "collection_jobs": "GET /api/v1/collections/jobs",
                         "collection_job": "GET /api/v1/collections/jobs/<job_id>",
+                        "collection_job_cancel": "POST /api/v1/collections/jobs/<job_id>/cancel",
+                        "collection_recover": "POST /api/v1/collections/recover",
                         "workbench_keywords": "GET/POST /api/v1/workbench/keywords",
                         "workbench_authors": "GET/POST /api/v1/workbench/authors",
                         "workbench_artworks": "GET/POST /api/v1/workbench/artworks",
                         "workbench_settings": "GET/POST /api/v1/workbench/settings",
                         "workbench_ai_jobs": "GET /api/v1/workbench/ai-jobs",
                         "workbench_engine": "POST /api/v1/workbench/engine",
+                        "server_shutdown": "POST /api/v1/server/shutdown",
                         "openapi": "GET /api/openapi.json",
                     },
                 }
@@ -1696,8 +2394,39 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/collections/capabilities":
             self._json(_collector_capability_snapshot())
             return
+        if path == "/api/collections/batch":
+            query = parse_qs(parsed.query)
+            try:
+                limit = max(1, min(int(query.get("limit", ["50"])[0]), 100))
+            except (TypeError, ValueError):
+                limit = 50
+            self._json(_collection_batches_snapshot(limit=limit))
+            return
+        if path.startswith("/api/collections/batch/"):
+            batch_id = path[len("/api/collections/batch/"):].strip("/")
+            if not batch_id or "/" in batch_id:
+                self._json({"error": "not found"}, 404)
+                return
+            with COLLECTION_BATCHES_LOCK:
+                batch = copy.deepcopy(COLLECTION_BATCHES.get(batch_id))
+            if batch is None:
+                self._json({"error": "批量采集任务不存在"}, 404)
+            else:
+                self._json(_collection_batch_payload(batch))
+            return
+        if path == "/api/collections/jobs":
+            query = parse_qs(parsed.query)
+            try:
+                limit = max(1, min(int(query.get("limit", ["50"])[0]), 100))
+            except (TypeError, ValueError):
+                limit = 50
+            self._json(_collection_jobs_snapshot(limit=limit))
+            return
         if path.startswith("/api/collections/jobs/"):
-            job_id = path.rsplit("/", 1)[-1]
+            job_id = path[len("/api/collections/jobs/"):].strip("/")
+            if not job_id or "/" in job_id:
+                self._json({"error": "not found"}, 404)
+                return
             with COLLECTION_TASKS_LOCK:
                 task = copy.deepcopy(COLLECTION_TASKS.get(job_id))
             if task is None:
@@ -1737,7 +2466,9 @@ class Handler(BaseHTTPRequestHandler):
             with COLLECTION_TASKS_LOCK:
                 collecting = any(task.get("status") in {"queued", "discovering", "download_queued", "running"}
                                  for task in COLLECTION_TASKS.values())
-            if downloading or collecting or _collector_capability_snapshot().get("busy"):
+            with COLLECTION_BATCHES_LOCK:
+                batching = any(batch.get("status") == "running" for batch in COLLECTION_BATCHES.values())
+            if downloading or collecting or batching or _collector_capability_snapshot().get("busy"):
                 self._json({"status": "busy", "error": "任务仍在运行，请等待空闲后重启。"}, 409)
                 return
             self._json({"status": "stopping", "pid": os.getpid()})
@@ -1788,6 +2519,312 @@ class Handler(BaseHTTPRequestHandler):
             except Exception as exc:
                 self._json({"error": str(exc)}, 503)
             return
+        if api_path == "/api/collections/recover":
+            body = self._read_json_body(max_bytes=64 * 1024)
+            if body is None:
+                return
+            force_close = bool(body.get("force_close", True))
+            self._json(_recover_collections(force_close=force_close))
+            return
+        if api_path.startswith("/api/collections/jobs/") and api_path.endswith("/cancel"):
+            job_id = api_path[len("/api/collections/jobs/"):-len("/cancel")].strip("/")
+            if not job_id or "/" in job_id:
+                self._json({"error": "not found"}, 404)
+                return
+            payload, found = _cancel_collection_job(job_id, reason="用户取消采集任务")
+            if not found:
+                self._json({"error": "采集任务不存在"}, 404)
+                return
+            self._json(payload)
+            return
+        if api_path == "/api/collections/batch":
+            body = self._read_json_body(max_bytes=512 * 1024)
+            if body is None:
+                return
+            raw_keywords = body.get("keywords")
+            if (
+                not isinstance(raw_keywords, list)
+                or not (1 <= len(raw_keywords) <= 200)
+                or any(
+                    not isinstance(k, str)
+                    or not k.strip()
+                    or len(k.strip()) > 100
+                    or "\n" in k
+                    or "\r" in k
+                    for k in raw_keywords
+                )
+            ):
+                self._json({"error": "keywords 需为 1-200 个不超过 100 字符的非空关键词"}, 400)
+                return
+            keywords = [k.strip() for k in raw_keywords]
+
+            raw_plat = str(body.get("platform") or "douyin").strip().lower()
+            if raw_plat in {"juguang", "xhs_juguang", "聚光", "小红书聚光", "聚光内容广场"}:
+                requested_platform = "juguang"
+            elif raw_plat in {"xiaohongshu", "xhs", "小红书"}:
+                requested_platform = "xiaohongshu"
+            else:
+                requested_platform = "douyin"
+
+            count = body.get("count", 20)
+            min_images = body.get("min_images", 3)
+            max_images = body.get("max_images", 20)
+            if (
+                isinstance(count, bool) or not isinstance(count, int) or not 0 <= count <= 500
+                or isinstance(min_images, bool) or not isinstance(min_images, int)
+                or isinstance(max_images, bool) or not isinstance(max_images, int)
+                or not 0 <= min_images <= max_images <= 50
+            ):
+                self._json({"error": "数量需为 0–500（0=全部）；图片范围需满足 0 ≤ 最小张数 ≤ 最大张数 ≤ 50"}, 400)
+                return
+
+            sleep_min = body.get("sleep_min", 6.0)
+            if isinstance(sleep_min, bool) or not isinstance(sleep_min, (int, float)) or not 0.0 <= float(sleep_min) <= 3600.0:
+                self._json({"error": "sleep_min 需为 0–3600 之间的数字"}, 400)
+                return
+            sleep_min = float(sleep_min)
+            default_sleep_max = max(sleep_min, 12.0) if "sleep_max" not in body else 12.0
+            sleep_max = body.get("sleep_max", default_sleep_max)
+            if (
+                isinstance(sleep_max, bool)
+                or not isinstance(sleep_max, (int, float))
+                or not sleep_min <= float(sleep_max) <= 3600.0
+            ):
+                self._json({"error": "sleep_max 需为大于等于 sleep_min 且不超过 3600 的数字"}, 400)
+                return
+            sleep_max = float(sleep_max)
+
+            all_cfg = workbench_store.get_settings(bridge_dir=WORKBENCH_BRIDGE_DIR) or {}
+            dl_cfg = all_cfg.get("download", {})
+            kw_cfg = all_cfg.get("keyword", {})
+            output_dir = body.get("output_dir") or dl_cfg.get("output_dir") or DEFAULT_OUTPUT_DIR
+            mode = body.get("mode", dl_cfg.get("delay_mode") or "auto")
+            image_format = body.get("image_format") or dl_cfg.get("image_format") or "jpg"
+            title_template = str(
+                body.get("title_template")
+                or dl_cfg.get("title_template")
+                or workbench_store.DEFAULT_TITLE_TEMPLATE
+            ).strip()
+            set_file_time = bool(body.get("set_file_time_to_publish", dl_cfg.get("set_file_time_to_publish", True)))
+            if not isinstance(output_dir, str) or not output_dir.strip() or len(output_dir) > 4096:
+                self._json({"error": "保存位置格式无效"}, 400)
+                return
+            if not isinstance(mode, str) or mode not in DELAY_MODES:
+                self._json({"error": "下载节奏无效"}, 400)
+                return
+            if not isinstance(image_format, str) or image_format not in {"keep", "jpg", "png"}:
+                self._json({"error": "图片格式无效"}, 400)
+                return
+
+            raw_mtype = str(body.get("media_type") or "").strip().lower()
+            if raw_mtype not in {"image", "video", "all"}:
+                media_type = "all" if bool(body.get("allow_video", False)) else "image"
+            else:
+                media_type = raw_mtype
+            allow_video = media_type in {"video", "all"}
+            no_filter = bool(body.get("no_filter", False))
+            direct_download = bool(body.get("direct_download", True))
+            auto_ingest_material = bool(body.get("auto_ingest_material", True))
+            skip_downloaded_history = bool(body.get("skip_downloaded_history", True))
+            juguang_category = str(body.get("juguang_category") or kw_cfg.get("juguang_category") or "客资收集").strip()
+            web_sort = str(
+                body.get("web_sort")
+                or (kw_cfg.get("juguang_sort") if requested_platform == "juguang" else kw_cfg.get("web_sort"))
+                or ("阅读量" if requested_platform == "juguang" else "综合排序")
+            ).strip()
+            web_publish_time = str(
+                body.get("web_publish_time")
+                or (kw_cfg.get("juguang_time") if requested_platform == "juguang" else kw_cfg.get("web_publish_time"))
+                or ("近7日" if requested_platform == "juguang" else "不限")
+            ).strip()
+
+            batch_id = uuid.uuid4().hex
+            now = time.time()
+            batch_record = {
+                "batch_id": batch_id,
+                "status": "running",
+                "current_index": 0,
+                "paused_reason": "",
+                "pause_requested": False,
+                "active_job_id": "",
+                "created_at": now,
+                "updated_at": now,
+                "finished_at": 0,
+                "platform": requested_platform,
+                "count": count,
+                "media_type": media_type,
+                "allow_video": allow_video,
+                "no_filter": no_filter,
+                "min_images": min_images,
+                "max_images": max_images,
+                "direct_download": direct_download,
+                "auto_ingest_material": auto_ingest_material,
+                "skip_downloaded_history": skip_downloaded_history,
+                "web_sort": web_sort,
+                "web_publish_time": web_publish_time,
+                "juguang_category": juguang_category,
+                "sleep_min": sleep_min,
+                "sleep_max": sleep_max,
+                "output_dir": output_dir,
+                "mode": mode,
+                "image_format": image_format,
+                "title_template": title_template,
+                "set_file_time_to_publish": set_file_time,
+                "items": [
+                    {
+                        "keyword": kw,
+                        "status": "pending",
+                        "job_id": "",
+                        "discovered_count": 0,
+                        "downloaded_count": 0,
+                        "ingest_summary": "",
+                        "message": "",
+                        "updated_at": "",
+                    }
+                    for kw in keywords
+                ],
+            }
+            with COLLECTION_BATCHES_LOCK:
+                COLLECTION_BATCHES[batch_id] = batch_record
+                for old_id in list(COLLECTION_BATCHES)[:-100]:
+                    COLLECTION_BATCHES.pop(old_id, None)
+                payload = _collection_batch_payload(batch_record)
+            _save_collection_batches()
+            _start_collection_batch_worker(batch_id)
+            self._json(
+                payload,
+                202,
+                {"Location": f"/api/v1/collections/batch/{batch_id}", "Retry-After": "2"},
+            )
+            return
+        if api_path.startswith("/api/collections/batch/"):
+            rest = api_path[len("/api/collections/batch/"):].strip("/")
+            parts = rest.split("/") if rest else []
+            if len(parts) != 2 or parts[1] not in {"pause", "resume", "cancel"}:
+                self._json({"error": "not found"}, 404)
+                return
+            batch_id, action = parts[0], parts[1]
+            if action == "pause":
+                with COLLECTION_BATCHES_LOCK:
+                    batch = COLLECTION_BATCHES.get(batch_id)
+                    if batch is None:
+                        self._json({"error": "批量采集任务不存在"}, 404)
+                        return
+                    cur_status = batch.get("status")
+                    if cur_status in {"completed", "cancelled"}:
+                        self._json({"error": "该批量任务已结束"}, 409)
+                        return
+                    if cur_status not in {"paused", "paused_verification"}:
+                        ctrl = _get_batch_control(batch_id)
+                        ctrl["pause_event"].set()
+                        ctrl["wake_event"].set()
+                        batch["pause_requested"] = True
+                        batch["updated_at"] = time.time()
+                    payload = _collection_batch_payload(batch)
+                _save_collection_batches()
+                self._json(payload)
+                return
+            if action == "resume":
+                was_verification = False
+                need_spawn = False
+                with COLLECTION_BATCHES_LOCK:
+                    batch = COLLECTION_BATCHES.get(batch_id)
+                    if batch is None:
+                        self._json({"error": "批量采集任务不存在"}, 404)
+                        return
+                    cur_status = batch.get("status")
+                    if cur_status in {"completed", "cancelled"}:
+                        self._json({"error": "该批量任务已结束，无法恢复"}, 409)
+                        return
+                    if cur_status == "running":
+                        if batch.get("pause_requested"):
+                            ctrl = _get_batch_control(batch_id)
+                            ctrl["pause_event"].clear()
+                            batch["pause_requested"] = False
+                            batch["updated_at"] = time.time()
+                        payload = _collection_batch_payload(batch)
+                    else:
+                        was_verification = (cur_status == "paused_verification")
+                        need_spawn = True
+                if need_spawn:
+                    if was_verification:
+                        try:
+                            from universal_downloader.web import native_collector
+                            eng = native_collector.get_engine()
+                            consume_fn = getattr(eng, "consume_paused_job", None)
+                            if callable(consume_fn):
+                                consume_fn()
+                            if hasattr(eng, "_verification_required"):
+                                lock = getattr(eng, "_state_lock", None)
+                                if lock:
+                                    with lock:
+                                        eng._verification_required = False
+                                else:
+                                    eng._verification_required = False
+                        except Exception:
+                            pass
+                    with COLLECTION_BATCHES_LOCK:
+                        batch = COLLECTION_BATCHES.get(batch_id)
+                        batch["status"] = "running"
+                        batch["paused_reason"] = ""
+                        batch["pause_requested"] = False
+                        batch["active_job_id"] = ""
+                        batch["updated_at"] = time.time()
+                        idx = int(batch.get("current_index") or 0)
+                        items = batch.get("items") or []
+                        if 0 <= idx < len(items) and isinstance(items[idx], dict):
+                            if items[idx].get("status") in {"verification_required", "login_required", "running", "error"}:
+                                items[idx]["status"] = "pending"
+                                items[idx]["message"] = "已恢复，等待重新执行"
+                                items[idx]["updated_at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+                        payload = _collection_batch_payload(batch)
+                    _save_collection_batches()
+                    _start_collection_batch_worker(batch_id)
+                else:
+                    _save_collection_batches()
+                self._json(payload)
+                return
+            if action == "cancel":
+                active_job_id = ""
+                was_done = False
+                with COLLECTION_BATCHES_LOCK:
+                    batch = COLLECTION_BATCHES.get(batch_id)
+                    if batch is None:
+                        self._json({"error": "批量采集任务不存在"}, 404)
+                        return
+                    ctrl = _get_batch_control(batch_id)
+                    ctrl["cancel_event"].set()
+                    ctrl["wake_event"].set()
+                    active_job_id = str(batch.get("active_job_id") or "")
+                    if not active_job_id:
+                        idx = int(batch.get("current_index") or 0)
+                        items = batch.get("items") or []
+                        if 0 <= idx < len(items) and isinstance(items[idx], dict):
+                            active_job_id = str(items[idx].get("job_id") or "")
+                    was_done = batch.get("status") in {"completed", "cancelled"}
+                    if not was_done:
+                        now = time.time()
+                        now_str = time.strftime("%Y-%m-%d %H:%M:%S")
+                        batch["status"] = "cancelled"
+                        batch["pause_requested"] = False
+                        batch["paused_reason"] = ""
+                        batch["active_job_id"] = ""
+                        batch["finished_at"] = now
+                        batch["updated_at"] = now
+                        for row in batch.get("items") or []:
+                            if isinstance(row, dict) and row.get("status") == "running":
+                                row["status"] = "cancelled"
+                                row["message"] = "批量队列已取消"
+                                row["updated_at"] = now_str
+                    payload = _collection_batch_payload(batch)
+                if not was_done:
+                    _save_collection_batches()
+                    if active_job_id:
+                        _cancel_collection_job(active_job_id, reason="批量队列已取消")
+                    else:
+                        _stop_collection_engine()
+                self._json(payload)
+                return
         if api_path in {"/api/collections/homepage", "/api/collections/keyword"}:
             try:
                 length = int(self.headers.get("Content-Length", 0))
@@ -2400,7 +3437,7 @@ def _open_workbench_ui(url, prefer_app=True):
 
 
 def main(argv=None):
-    global WEB_HISTORY, COLLECTION_TASKS
+    global WEB_HISTORY, COLLECTION_TASKS, COLLECTION_BATCHES
     if sys.stdout is None:
         sys.stdout = open(os.devnull, "w", encoding="utf-8", errors="ignore")
     if sys.stderr is None:
@@ -2419,6 +3456,8 @@ def main(argv=None):
         WEB_HISTORY = _load_web_history()
     with COLLECTION_TASKS_LOCK:
         COLLECTION_TASKS = _load_collection_tasks()
+    with COLLECTION_BATCHES_LOCK:
+        COLLECTION_BATCHES = _load_collection_batches()
 
     url = f"http://{args.host}:{args.port}"
     prefer_app = bool(args.app or not args.browser)

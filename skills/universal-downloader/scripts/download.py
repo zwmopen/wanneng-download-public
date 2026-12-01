@@ -26,6 +26,12 @@ def parse_args():
     parser.add_argument("--engine-home")
     parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument(
+        "--image-format",
+        choices=["jpg", "png", "keep"],
+        default=None,
+        help="Override persisted image format setting (default: settings.json image_format or jpg)",
+    )
+    parser.add_argument(
         "--progress-file",
         help="append one UTF-8 JSONL event after each URL; final JSON remains on stdout",
     )
@@ -82,7 +88,7 @@ def main() -> int:
     try:
         from universal_downloader.core.downloader import DELAY_MODES
         from universal_downloader.core.unified_downloader import UnifiedDownloader
-        from universal_downloader.storage import history_path, prepare_user_data
+        from universal_downloader.storage import history_path, load_settings, prepare_user_data
     except ImportError as exc:
         emit_payload({
             "success": 0,
@@ -106,12 +112,14 @@ def main() -> int:
         return 2
 
     try:
+        resolved_image_format = args.image_format or load_settings().get("image_format", "jpg")
         downloader = UnifiedDownloader(
             output_dir=args.output,
             delay=DELAY_MODES[args.mode],
             on_progress=_progress_callback(args.progress_file, args.output),
             engine_home=args.engine_home,
             timeout=args.timeout,
+            image_format=resolved_image_format,
         )
         result = downloader.download(urls)
     except Exception as exc:
