@@ -1,0 +1,30 @@
+name: UniversalDownloader
+options:
+  bundleIdPrefix: com.zwmopen
+  deploymentTarget:
+    iOS: "12.0"
+settings:
+  base:
+    SWIFT_VERSION: 5.9
+    DEVELOPMENT_TEAM: ""
+targets:
+  UniversalDownloader:
+    type: application
+    platform: iOS
+    sources:
+      - path: UniversalDownloaderLegacy
+        excludes:
+          - Resources
+      - path: UniversalDownloaderLegacy/Resources
+        buildPhase: resources
+      - path: UniversalDownloader/Assets.xcassets
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zwmopen.universaldownloader
+        PRODUCT_NAME: UniversalDownloader
+        MARKETING_VERSION: 5.0.0
+        CURRENT_PROJECT_VERSION: 500
+        INFOPLIST_FILE: UniversalDownloader/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    scheme:
+      testTargets: []

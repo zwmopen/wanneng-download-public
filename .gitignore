@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.log
+*.db
+*.sqlite
+config/
+runtime/
+build/
+dist/
+*.ipa
+*.apk
+*.exe
