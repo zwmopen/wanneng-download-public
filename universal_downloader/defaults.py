@@ -7,7 +7,7 @@ from pathlib import Path
 DEFAULT_CAPTURE_DIR = Path(
     os.environ.get(
         "UNIVERSAL_DOWNLOADER_CAPTURE_DIR",
-        r"D:\江湖有旅人\03-生产车间\01-原料库\02-图文原料\_-正在采集",
+        str(Path.home() / "Downloads" / "UniversalDownloader" / "Capture"),
     )
 ).expanduser()
 
